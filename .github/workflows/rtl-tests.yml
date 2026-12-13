@@ -1,0 +1,32 @@
+name: rtl tests
+
+on:
+  push:
+    paths: ["rtl/**", "sim/**", "sw/lib/**", ".github/workflows/rtl-tests.yml"]
+  pull_request:
+    paths: ["rtl/**", "sim/**", "sw/lib/**", ".github/workflows/rtl-tests.yml"]
+
+jobs:
+  golden:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        dim: [4, 8]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Golden model vs C library
+        run: python3 sim/golden/check_golden.py --dim ${{ matrix.dim }}
+
+  verilator:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        n: [4, 8]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Verilator
+        run: sudo apt-get update && sudo apt-get install -y verilator && verilator --version
+      - name: Lint, build and run the testbench
+        run: make -C sim/tb N=${{ matrix.n }}
+      - name: Second seed
+        run: make -C sim/tb N=${{ matrix.n }} SEED=12345
