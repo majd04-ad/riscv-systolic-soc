@@ -6,22 +6,25 @@ Final engineering project by Majd and Jobran.
 
 ## Status
 
-Early setup. First target is a 4x4 INT8 weight-stationary array (INT32 accumulation), parameterized so it can grow to 8x8. The array core and requantization stage are in `rtl/accel` with a Verilator testbench that checks them against the C library; see [docs/accel/systolic_array.md](docs/accel/systolic_array.md). The FPGA board is not chosen yet, so RTL stays vendor-neutral and board files live only under `fpga/`.
+Early setup. First target is a 4x4 INT8 weight-stationary array (INT32 accumulation), parameterized so it can grow to 8x8. The array core and requantization stage are in `rtl/accel` with a Verilator testbench that checks them against the C library; see [docs/accel/systolic_array.md](docs/accel/systolic_array.md). It is connected to Ibex as a memory-mapped device with on-chip buffers and a C driver ([docs/soc/accelerator.md](docs/soc/accelerator.md)); with the CPU moving the data it runs a 64^3 GEMM 12.4x and a convolution layer up to 9.0x faster than the CPU alone ([docs/benchmarks/accel_mmio.md](docs/benchmarks/accel_mmio.md)). The FPGA board is not chosen yet, so RTL stays vendor-neutral and board files live only under `fpga/`.
 
 ## Repository layout
 
-| Path                | Contents                                                                           |
-| ------------------- | ---------------------------------------------------------------------------------- |
-| `rtl/accel/`        | Systolic array: PE, NxN array, input skew, control FSM, tiling                     |
-| `rtl/soc/`          | SoC top: Ibex wrapper, bus interconnect, memories, accelerator register block, DMA |
-| `rtl/common/`       | Shared packages and small utility modules                                          |
-| `sw/lib/`           | Bare-metal drivers and runtime (accelerator driver, startup, linker script)        |
-| `sw/apps/`          | Test programs and benchmarks (GEMM, im2col convolution)                            |
-| `sim/tb/` | Verilator testbenches (`make -C sim/tb`, `N=8` for 8x8) |
-| `sim/golden/` | Python golden models used to check RTL results (`python3 sim/golden/check_golden.py`) |
-| `fpga/`             | Board-specific constraints and build scripts (added once a board is picked)        |
-| `docs/`             | Design notes, register map, reports                                                |
-| `third_party/ibex/` | Ibex core, git submodule pinned to tag `v2.1.0`                                    |
+| Path                | Contents                                                                                                                      |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `rtl/accel/`        | Systolic array: PE, NxN array, input skew, control FSM, tiling                                                                |
+| `rtl/soc/`          | Accelerator bus wrapper (`sa_accel`: registers, buffers, sequencer) and SoC top (Ibex Simple System + accelerator); DMA later |
+| `rtl/common/`       | Shared packages and small utility modules                                                                                     |
+| `sw/lib/`           | Reference GEMM, im2col and requantization in C                                                                                |
+| `sw/driver/`        | Accelerator driver: `gemm_tile_accel` tile kernel and `gemm_i8_accel`                                                         |
+| `sw/apps/`          | Test programs and benchmarks (GEMM, im2col convolution)                                                                       |
+| `sim/tb/`           | Verilator testbench for the array core (`make -C sim/tb`, `N=8` for 8x8)                                                      |
+| `sim/accel/`        | Verilator testbench for the bus wrapper with the real driver (`make -C sim/accel`)                                            |
+| `sim/soc/`          | FuseSoC build of the full SoC simulator (`make -C sim/soc`)                                                                   |
+| `sim/golden/`       | Python golden models used to check RTL results (`python3 sim/golden/check_golden.py`)                                         |
+| `fpga/`             | Board-specific constraints and build scripts (added once a board is picked)                                                   |
+| `docs/`             | Design notes, register map, reports                                                                                           |
+| `third_party/ibex/` | Ibex core, git submodule pinned to tag `v2.1.0`                                                                               |
 
 ## Getting started
 
