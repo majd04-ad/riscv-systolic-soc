@@ -1,0 +1,26 @@
+CAPI=2:
+# FuseSoC core with the project's own RTL: the systolic array (accel/),
+# the memory-mapped wrapper and SoC top level (soc/), and shared blocks
+# (common/). Used by sim/soc/soc_top.core.
+name: "project418:soc:rtl"
+description: "Systolic array accelerator, its bus wrapper and the SoC top level"
+filesets:
+  files_rtl:
+    depend:
+      - lowrisc:ibex:ibex_top_tracing
+      - lowrisc:ibex:sim_shared
+    files:
+      - common/sdp_ram.sv
+      - accel/sa_pe.sv
+      - accel/sa_delay.sv
+      - accel/sa_array.sv
+      - accel/sa_core.sv
+      - accel/sa_requant.sv
+      - soc/sa_accel.sv
+      - soc/soc_top.sv
+    file_type: systemVerilogSource
+
+targets:
+  default:
+    filesets:
+      - files_rtl

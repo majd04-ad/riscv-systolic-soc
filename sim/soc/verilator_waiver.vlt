@@ -1,0 +1,11 @@
+// Lint waivers for the SoC top level, as for the Simple System
+// (third_party/ibex/examples/simple_system/lint/verilator_waiver.vlt).
+
+`verilator_config
+
+lint_off -rule WIDTH -file "*/soc/soc_top.sv"
+         -match "*expects 1 bits*Initial value's CONST '32'h1'*"
+
+public -module "soc_top" -var "RV32E"
+public -module "soc_top" -var "RV32M"
+public -module "soc_top" -var "RV32B"

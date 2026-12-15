@@ -1,0 +1,140 @@
+CAPI=2:
+# FuseSoC core for the project SoC (rtl/soc/soc_top.sv): the Ibex Simple
+# System plus the systolic array accelerator, simulated with Verilator.
+# Build with sim/soc/Makefile.
+name: "project418:soc:soc_top"
+description: "Ibex Simple System with the sa_accel systolic array accelerator"
+filesets:
+  files_rtl:
+    depend:
+      - project418:soc:rtl
+
+  files_verilator:
+    depend:
+      - lowrisc:dv_verilator:memutil_verilator
+      - lowrisc:dv_verilator:simutil_verilator
+      - lowrisc:dv_verilator:ibex_pcounts
+    files:
+      - verilator_waiver.vlt: {file_type: vlt}
+      - soc_sim.cc: {file_type: cppSource}
+
+parameters:
+  RV32E:
+    datatype: int
+    paramtype: vlogparam
+    default: 0
+  RV32M:
+    datatype: str
+    default: ibex_pkg::RV32MFast
+    paramtype: vlogdefine
+  RV32B:
+    datatype: str
+    default: ibex_pkg::RV32BNone
+    paramtype: vlogdefine
+  RegFile:
+    datatype: str
+    default: ibex_pkg::RegFileFF
+    paramtype: vlogdefine
+  ICache:
+    datatype: int
+    default: 0
+    paramtype: vlogparam
+  ICacheECC:
+    datatype: int
+    default: 0
+    paramtype: vlogparam
+  BranchTargetALU:
+    datatype: int
+    paramtype: vlogparam
+    default: 0
+  WritebackStage:
+    datatype: int
+    paramtype: vlogparam
+    default: 0
+  SecureIbex:
+    datatype: int
+    default: 0
+    paramtype: vlogparam
+  ICacheScramble:
+    datatype: int
+    default: 0
+    paramtype: vlogparam
+  BranchPredictor:
+    datatype: int
+    paramtype: vlogparam
+    default: 0
+  DbgTriggerEn:
+    datatype: int
+    default: 0
+    paramtype: vlogparam
+  PMPEnable:
+    datatype: int
+    default: 0
+    paramtype: vlogparam
+  PMPGranularity:
+    datatype: int
+    default: 0
+    paramtype: vlogparam
+  PMPNumRegions:
+    datatype: int
+    default: 4
+    paramtype: vlogparam
+  MHPMCounterNum:
+    datatype: int
+    paramtype: vlogparam
+    default: 0
+  MHPMCounterWidth:
+    datatype: int
+    paramtype: vlogparam
+    default: 40
+  AccelN:
+    datatype: int
+    paramtype: vlogparam
+    default: 4
+    description: "Systolic array size N (N x N PEs)"
+  AccelDepth:
+    datatype: int
+    paramtype: vlogparam
+    default: 256
+    description: "Rows in the accelerator's A and C buffers"
+
+targets:
+  default: &default_target
+    filesets:
+      - files_rtl
+      - tool_verilator ? (files_verilator)
+    toplevel: soc_top
+    parameters:
+      - RV32E
+      - RV32M
+      - RV32B
+      - RegFile
+      - ICache
+      - ICacheScramble
+      - ICacheECC
+      - BranchTargetALU
+      - WritebackStage
+      - SecureIbex
+      - BranchPredictor
+      - DbgTriggerEn
+      - PMPEnable
+      - PMPGranularity
+      - PMPNumRegions
+      - MHPMCounterNum
+      - MHPMCounterWidth
+      - AccelN
+      - AccelDepth
+
+  sim:
+    <<: *default_target
+    default_tool: verilator
+    tools:
+      verilator:
+        mode: cc
+        verilator_options:
+          - '-CFLAGS "-std=c++14 -Wall -DTOPLEVEL_NAME=soc_top -O2"'
+          - '-LDFLAGS "-pthread -lutil -lelf"'
+          - "-Wall"
+          - "-Wwarn-IMPERFECTSCH"
+          - "--unroll-count 72"
+          - "-O3"
