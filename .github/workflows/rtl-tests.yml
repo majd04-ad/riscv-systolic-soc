@@ -2,9 +2,9 @@ name: rtl tests
 
 on:
   push:
-    paths: ["rtl/**", "sim/**", "sw/lib/**", ".github/workflows/rtl-tests.yml"]
+    paths: ["rtl/**", "sim/**", "sw/lib/**", "sw/driver/**", ".github/workflows/rtl-tests.yml"]
   pull_request:
-    paths: ["rtl/**", "sim/**", "sw/lib/**", ".github/workflows/rtl-tests.yml"]
+    paths: ["rtl/**", "sim/**", "sw/lib/**", "sw/driver/**", ".github/workflows/rtl-tests.yml"]
 
 jobs:
   golden:
@@ -30,3 +30,21 @@ jobs:
         run: make -C sim/tb N=${{ matrix.n }}
       - name: Second seed
         run: make -C sim/tb N=${{ matrix.n }} SEED=12345
+
+  accel:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - {n: 4, depth: 256}
+          - {n: 8, depth: 256}
+          - {n: 4, depth: 16}
+          - {n: 8, depth: 8}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Verilator
+        run: sudo apt-get update && sudo apt-get install -y verilator && verilator --version
+      - name: Bus wrapper and driver against the C library
+        run: make -C sim/accel N=${{ matrix.n }} DEPTH=${{ matrix.depth }}
+      - name: Second seed
+        run: make -C sim/accel N=${{ matrix.n }} DEPTH=${{ matrix.depth }} SEED=12345

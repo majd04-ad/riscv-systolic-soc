@@ -11,8 +11,10 @@ bare-metal later.
 | `lib/include/gemm.h`, `lib/src/gemm.c` | INT8 GEMM with INT32 accumulation: plain baseline and a version tiled for the array |
 | `lib/include/conv.h`, `lib/src/conv.c` | im2col, direct convolution, and convolution as im2col + GEMM |
 | `lib/include/requant.h`, `lib/src/requant.c` | INT32 to INT8 requantization between layers |
+| `driver/include/sa_accel.h`, `driver/src/sa_accel.c` | Accelerator driver: register map, `gemm_tile_accel` (a `gemm_tile_fn`) and `gemm_i8_accel` (see `docs/soc/accelerator.md`) |
 | `tests/` | Self-checking tests and a minimal harness with no printf or malloc |
 | `apps/bench_cpu/` | CPU-only GEMM and im2col benchmark for Ibex (results in `docs/benchmarks/cpu_baseline.md`) |
+| `apps/bench_accel/` | The same cases on the accelerator (results in `docs/benchmarks/accel_mmio.md`) |
 
 ## Running the tests
 
@@ -46,11 +48,10 @@ the same targets for `ACCEL_DIM` 4 and 8.
 load one weight tile and stream every row of A through it, accumulating
 partial sums in C. Edge tiles are zero-padded.
 
-Each pass goes through a `gemm_tile_fn` callback. Today that is
-`gemm_tile_sw`, a software model of one array pass. The accelerator driver
-will provide a callback with the same signature that writes the tile and
-the rows of A to the accelerator and reads back C, so the tiling code and
-these tests carry over unchanged. `tests/test_gemm.c` checks the contract
+Each pass goes through a `gemm_tile_fn` callback: `gemm_tile_sw`, a
+software model of one array pass, or `gemm_tile_accel` from the driver,
+which writes the tile and the rows of A to the accelerator and reads back
+C, so the tiling code carries over unchanged. `tests/test_gemm.c` checks the contract
 such a callback can rely on (tile sizes, zero padding, call count).
 
 ## Running on Ibex
@@ -60,4 +61,4 @@ bare-metal build, add a platform file that writes `test_putc` to the UART
 or the simulator's output device, and link it with startup code and a
 linker script in place of the host one. `apps/bench_cpu` does this for the
 Ibex Simple System (`platform_ibex.c`, with the Simple System's `crt0.S`
-and `link.ld`); see its Makefile.
+and `link.ld`); see its Makefile.
