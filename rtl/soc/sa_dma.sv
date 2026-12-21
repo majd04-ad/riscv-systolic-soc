@@ -28,7 +28,8 @@
 // loc_err_i, with the grant, refuses an address (unmapped, or in a buffer
 // half the running sequencer owns).
 //
-// A bus error, a refused local address or misaligned parameters end the
+// A bus error, a refused local address, misaligned parameters or a
+// transfer whose local rows would run past the 64 kB window end the
 // transfer with err_o set. done_o is set when a transfer ends, with or
 // without error; both are cleared by the next start.
 module sa_dma (
@@ -229,8 +230,15 @@ module sa_dma (
   logic bus_error;
   assign bus_error = host_rvalid_i & host_err_i & (rd_pend_q | wr_pend_q);
 
+  // The last local word must stay inside the 64 kB window: the 16-bit
+  // local counters would otherwise wrap into another buffer.
+  logic [33:0] loc_last;
+  assign loc_last = 34'(loc_i) + (34'(rows_i) - 34'd1) * 34'(loc_stride_i) +
+                    ((34'(bytes_i) + 34'd3) & ~34'd3) - 34'd4;
+
   logic bad_align;
   assign bad_align = (loc_i[1:0] != 2'b00) | (loc_stride_i[1:0] != 2'b00) |
+                     ((rows_i != '0) && (bytes_i != '0) && (loc_last > 34'hFFFC)) |
                      (dir_i & ((ext_i[1:0] != 2'b00) | (ext_stride_i[1:0] != 2'b00)));
 
   always_ff @(posedge clk_i or negedge rst_ni) begin

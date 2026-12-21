@@ -764,6 +764,8 @@ void test_dma() {
             {0x10, 4, SA_A_OFF, 4, 4, 2, SA_DMA_TO_MEM, "memory bus error out"},
             {kMemBase, 4, 0x0000, 4, 4, 2, 0, "registers are not a DMA target"},
             {kMemBase, 4, 0x0048, 4, 4, 2, SA_DMA_TO_MEM, "unmapped local address"},
+            {kMemBase, 4, SA_C_OFF, 0xC000, 4, 2, 0, "local rows wrap past the window"},
+            {kMemBase, 4, 0xFFFC, 4, 8, 1, 0, "local row runs past the window"},
         };
         for (const Bad& b : bad) {
             dma_program(b.ext, b.ext_stride, b.loc, b.loc_stride, b.bytes, b.rows);
@@ -773,6 +775,8 @@ void test_dma() {
                   b.what, dma_status());
         }
         CHECK(sa_mmio_read(SA_REG_ID) == SA_ID_VALUE, "registers intact after DMA errors");
+        CHECK(sa_dma_to_accel(SA_A_OFF, 4, mem_alloc<uint8_t>(4), 4, 4, 0x10000) == -1,
+              "driver refuses 65536 rows");
 
         // A long run owns half 0; a transfer into it fails, one into half
         // 1 works while the run goes on.

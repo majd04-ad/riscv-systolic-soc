@@ -36,6 +36,7 @@ module pp_ram #(
   output logic [WIDTH-1:0]   e_rdata_o
 );
 
+  // Address bits within a half; a one-word half has a single address 0.
   localparam int HAW = (AW > 1) ? AW - 1 : 1;
 
   logic [WIDTH-1:0] rdata [2];
@@ -51,15 +52,15 @@ module pp_ram #(
       if (own_i[h]) begin
         we    = s_we_i & (s_waddr_i[AW-1] == 1'(h));
         re    = s_re_i & (s_raddr_i[AW-1] == 1'(h));
-        waddr = HAW'(s_waddr_i);
-        raddr = HAW'(s_raddr_i);
+        waddr = (AW > 1) ? HAW'(s_waddr_i) : '0;
+        raddr = (AW > 1) ? HAW'(s_raddr_i) : '0;
         wbe   = s_wbe_i;
         wdata = s_wdata_i;
       end else begin
         we    = e_we_i & (e_waddr_i[AW-1] == 1'(h));
         re    = e_re_i & (e_raddr_i[AW-1] == 1'(h));
-        waddr = HAW'(e_waddr_i);
-        raddr = HAW'(e_raddr_i);
+        waddr = (AW > 1) ? HAW'(e_waddr_i) : '0;
+        raddr = (AW > 1) ? HAW'(e_raddr_i) : '0;
         wbe   = e_wbe_i;
         wdata = e_wdata_i;
       end

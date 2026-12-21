@@ -193,6 +193,13 @@ static void run(size_t rows, uint32_t flags)
 static int dma(uint32_t ext, size_t ext_stride, uint32_t loc, size_t loc_stride,
                size_t bytes, size_t rows, uint32_t flags)
 {
+    int err;
+
+    /* The local offset, its stride, the row length and count are 16 bits. */
+    if (loc > 0xffffu || loc_stride > 0xffffu || bytes > 0xffffu || rows > 0xffffu)
+        return -1;
+    /* The engine reads and writes memory behind the compiler's back. */
+    __asm__ volatile("" : : : "memory");
     set_reg(R_DMA_EXT, ext);
     set_reg(R_DMA_EXT_STRIDE, (uint32_t)ext_stride);
     set_reg(R_DMA_LOC, loc);
@@ -201,7 +208,9 @@ static int dma(uint32_t ext, size_t ext_stride, uint32_t loc, size_t loc_stride,
     set_reg(R_DMA_ROWS, (uint32_t)rows);
     SA_WR(SA_REG_DMA_CTRL, SA_DMA_START | flags);
     wait_status(SA_STATUS_DMA_DONE, SA_IRQ_DMA);
-    return (SA_RD(SA_REG_STATUS) & SA_STATUS_DMA_ERR) ? -1 : 0;
+    err = (SA_RD(SA_REG_STATUS) & SA_STATUS_DMA_ERR) != 0;
+    __asm__ volatile("" : : : "memory");
+    return err ? -1 : 0;
 }
 
 int sa_dma_to_accel(uint32_t loc, size_t loc_stride, const void *src, size_t src_stride,
