@@ -9,14 +9,22 @@
 // are both high. Lane x of a packed port is bits [x*W +: W].
 //
 //   w   Weight tile, N beats. Beat p is row p of W (K index p), lane j is
-//       W[p][j]. Accepted only while no rows are in flight, so a new tile
-//       never mixes with rows still using the old one.
+//       W[p][j]. Rows accepted after the last beat of a tile use that tile.
 //   a   One row of A per beat: lane p is A[i][k0 + p], plus the N partial
 //       sums acc[j] to add (C[i][n0 + j] from the previous K block, a bias,
 //       or zero). Not accepted while a weight load is pending or partly done.
 //   c   One result row per beat, in input order.
 //
 // If w_valid_i and a_valid_i are both high, the weights go first.
+//
+// The weights are double-buffered: every PE holds two tiles, and each row
+// carries the bank of the tile it uses through the array. A new tile is
+// written into the bank no row in flight uses, so it can load while the
+// rows of the previous tile are still in the array; w_ready_o only waits
+// for rows that use that bank (two tiles back) to leave. A producer that
+// sends tile, rows, tile, rows, ... back to back therefore loses only the
+// N cycles of each weight load, not the 2N - 1 cycles of a pipeline drain.
+// The stream semantics are the same as with a single bank.
 //
 // The array is one pipeline with a single enable: every register advances
 // when the output can move (c_ready_i, or no valid output). A row accepted
@@ -57,6 +65,9 @@ module sa_core #(
   logic [CNT_W-1:0]   w_cnt_q;
   logic               w_loading;
   logic [N-1:0]       w_row_we;
+  logic               act_bank_q;   // bank of the last complete tile
+  logic [LATENCY-1:0] sel_q;        // bank of the row in each stage
+  logic               shadow_busy;
 
   // ---------------------------------------------------------------------
   // Control
@@ -66,7 +77,10 @@ module sa_core #(
   assign empty     = ~|vld_q;
   assign w_loading = (w_cnt_q != '0);
 
-  assign w_ready_o = empty;
+  // The load bank is the one the current tile does not use. It is free
+  // once no row that uses it is left in the pipeline.
+  assign shadow_busy = |(vld_q & ~(sel_q ^ {LATENCY{~act_bank_q}}));
+  assign w_ready_o   = ~shadow_busy;
   assign a_ready_o = en & ~w_loading & ~w_valid_i;
 
   assign w_fire = w_valid_i & w_ready_o;
@@ -81,6 +95,15 @@ module sa_core #(
     end
   end
 
+  // The last beat of a tile makes its bank the active one.
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      act_bank_q <= 1'b0;
+    end else if (w_fire && w_cnt_q == CNT_W'(N - 1)) begin
+      act_bank_q <= ~act_bank_q;
+    end
+  end
+
   for (genvar r = 0; r < N; r++) begin : g_w_we
     assign w_row_we[r] = w_fire & (w_cnt_q == CNT_W'(r));
   end
@@ -89,10 +112,13 @@ module sa_core #(
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       vld_q <= '0;
+      sel_q <= '0;
     end else if (en) begin
       vld_q[0] <= a_fire;
+      sel_q[0] <= act_bank_q;
       for (int k = 1; k < LATENCY; k++) begin
         vld_q[k] <= vld_q[k-1];
+        sel_q[k] <= sel_q[k-1];
       end
     end
   end
@@ -108,6 +134,7 @@ module sa_core #(
   logic [N-1:0][DATA_W-1:0] a_in;
   logic [N-1:0][ACC_W-1:0]  acc_in;
   logic [N-1:0][DATA_W-1:0] a_skewed;
+  logic [N-1:0]             sel_skewed;
   logic [N-1:0][ACC_W-1:0]  acc_skewed;
   logic [N-1:0][ACC_W-1:0]  psum_bottom;
 
@@ -121,6 +148,8 @@ module sa_core #(
   for (genvar x = 0; x < N; x++) begin : g_skew
     sa_delay #(.WIDTH(DATA_W),.DEPTH(x)) u_a_skew (.clk_i,.rst_ni,.en_i(en),.d_i (a_in[x]),.q_o (a_skewed[x]));
 
+    sa_delay #(.WIDTH(1),.DEPTH(x)) u_sel_skew (.clk_i,.rst_ni,.en_i(en),.d_i (act_bank_q),.q_o (sel_skewed[x]));
+
     sa_delay #(.WIDTH(ACC_W),.DEPTH(x)) u_acc_skew (.clk_i,.rst_ni,.en_i(en),.d_i (acc_in[x]),.q_o (acc_skewed[x]));
 
     sa_delay #(.WIDTH(ACC_W),.DEPTH(N - 1 - x)) u_deskew (.clk_i,.rst_ni,.en_i(en),.d_i (psum_bottom[x]),.q_o (c_data_o[x]));
@@ -131,8 +160,10 @@ module sa_core #(
     .rst_ni,
     .en_i      (en),
     .w_row_we_i(w_row_we),
+    .w_bank_i  (~act_bank_q),
     .w_i       (w_data_i),
     .a_i       (a_skewed),
+    .sel_i     (sel_skewed),
     .psum_i    (acc_skewed),
     .psum_o    (psum_bottom)
   );
