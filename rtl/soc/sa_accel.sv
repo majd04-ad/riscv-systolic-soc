@@ -1,55 +1,87 @@
-// Memory-mapped systolic array accelerator for the Ibex data bus.
+// Memory-mapped systolic array accelerator for the Ibex data bus, with a
+// DMA engine and ping-pong buffers.
 //
-// Wraps sa_core and sa_requant with a register block, a weight tile
-// register file and two on-chip row buffers, and a sequencer that runs one
-// tile pass from the buffers:
+// Wraps sa_core, sa_requant and sa_dma with a register block, four on-chip
+// buffers and a sequencer. One run computes, for i < ROWS:
 //
-//   for i < ROWS:  C[i][j] = acc[i][j] + sum_{p < N} A[i][p] * W[p][j]
+//   C[C_BASE + i][j] = acc + sum_{k < K} A[i][k] * W[k][j]
 //
-// where acc is the C buffer's previous contents (or zero with ACC_ZERO), so
-// the pass updates the C buffer in place. With RQ set, each result row is
-// also requantized to INT8 and written back over row i of the A buffer.
+// in P = max(1, ceil(K / N)) passes over the array, pass p using weight
+// tile W_BASE + p and the N A values of unit A_BASE + i * A_RSTRIDE + p,
+// accumulating into the C buffer in place. acc is the C buffer's previous
+// contents, or zero with ACC_ZERO. In the last pass, A lanes at or past
+// K - (P - 1) * N are fed as zero, so K need not be a multiple of N and
+// the padding of A and W may hold anything. With RQ, the final rows are
+// also requantized to INT8 into row C_BASE + i of the Q buffer.
 //
-// The CPU fills W, A and C over the bus, writes CTRL.START, polls
-// STATUS.BUSY and reads C (or A) back. The bus is the simple
-// req/gnt/rvalid protocol of the Ibex Simple System (shared/rtl/bus.sv):
-// a request is granted at once and answered in the next cycle.
+// Passes follow each other without draining the array: sa_core's weights
+// are double-buffered, so the next tile loads while the last rows of the
+// previous pass are still in flight, and a pass of R rows costs R + N
+// cycles. The defaults (K = N, bases 0, A_RSTRIDE 1) give the single tile
+// pass of the first version.
+//
+// The DMA engine (sa_dma) copies between system memory, as a second host
+// on the Simple System bus, and the buffers. Every buffer is split into two
+// halves (pp_ram); during a run the sequencer owns the halves that hold
+// W_BASE, A_BASE and C_BASE (C and Q together) and the bus and the DMA
+// engine can use the other halves, so the next operands load and the last
+// results drain while the array computes. irq_o signals the end of a run
+// or of a DMA transfer.
 //
 // Address map (offsets in a 64 kB window; see docs/soc/accelerator.md):
 //
-//   0x0000 ID       RO  0x5341_0001
-//   0x0004 INFO     RO  [7:0] N, [31:16] DEPTH
-//   0x0008 CTRL     RW  [0] START (write 1, reads 0), [1] RQ, [2] ACC_ZERO
-//   0x000C STATUS   RO  [0] BUSY, [1] DONE (set at the end of a run,
-//                       cleared by START)
-//   0x0010 ROWS     RW  rows per run, 0..DEPTH
-//   0x0014 RQ_MULT  RW  requant multiplier
-//   0x0018 RQ_SHIFT RW  [5:0] requant shift
-//   0x001C RQ_ZP    RW  requant zero point
-//   0x0020 RQ_RELU  RW  [0] requant ReLU
-//   0x0024 CYCLES   RO  length of the last run in cycles
-//   0x0400 W        RW  weight tile, row p at 0x0400 + p * A_STRIDE * 4
-//   0x4000 A        RW  A buffer, row i at 0x4000 + i * A_STRIDE * 4
-//   0x8000 C        RW  C buffer, C[i][j] at 0x8000 + (i * C_STRIDE + j) * 4
+//   0x0000 ID         RO  0x5341_0002
+//   0x0004 INFO       RO  [7:0] N, [31:16] DEPTH (rows of C and Q)
+//   0x0008 CTRL       RW  [0] START (write 1, reads 0), [1] RQ, [2] ACC_ZERO
+//   0x000C STATUS     RO  [0] BUSY, [1] DONE, [2] ERR (last START refused),
+//                         [8] DMA_BUSY, [9] DMA_DONE, [10] DMA_ERR
+//   0x0010 ROWS       RW  rows per run, 0..DEPTH
+//   0x0014 RQ_MULT    RW  requant multiplier
+//   0x0018 RQ_SHIFT   RW  [5:0] requant shift
+//   0x001C RQ_ZP      RW  requant zero point
+//   0x0020 RQ_RELU    RW  [0] requant ReLU
+//   0x0024 CYCLES     RO  length of the last run in cycles
+//   0x0028 INFO2      RO  [15:0] A_DEPTH (A units), [31:16] W_TILES
+//   0x002C K          RW  [15:0] reduction length, reset N
+//   0x0030 A_BASE     RW  [15:0] A unit of row 0, pass 0
+//   0x0034 A_RSTRIDE  RW  [15:0] A units between rows, reset 1
+//   0x0038 W_BASE     RW  [15:0] weight tile of pass 0
+//   0x003C C_BASE     RW  [15:0] C and Q row of row 0
+//   0x0040 IRQ_EN     RW  [0] run DONE, [1] DMA_DONE
+//   0x0044 BUSY_CYC   RW  cycles any run was in progress; a write clears it
+//   0x0050 DMA_CTRL   RW  [0] START (write 1, reads 0), [1] DIR (1: to memory)
+//   0x0054 DMA_EXT    RW  system memory byte address of row 0
+//   0x0058 DMA_LOC    RW  [15:0] local offset of row 0 (in this window)
+//   0x005C DMA_BYTES  RW  [15:0] bytes per row
+//   0x0060 DMA_ROWS   RW  [15:0] rows
+//   0x0064 DMA_EXT_STRIDE RW bytes between rows in memory
+//   0x0068 DMA_LOC_STRIDE RW [15:0] bytes between local rows
+//   0x0400 W          RW  weight rows: row r (tile r / N, K index r % N)
+//                         at 0x0400 + r * A_STRIDE * 4
+//   0x2000 Q          RW  INT8 results, row i at 0x2000 + i * A_STRIDE * 4
+//   0x4000 A          RW  A units, unit u at 0x4000 + u * A_STRIDE * 4
+//   0x8000 C          RW  C buffer, C[i][j] at 0x8000 + (i * C_STRIDE + j) * 4
 //
-// A and W rows are N bytes packed little-endian into words (byte p is lane
-// p), A_STRIDE = next power of two of ceil(N / 4) words. C rows are N INT32
-// words, C_STRIDE = next power of two of N words. The parameters must keep
-// each region inside its window: N * A_STRIDE <= 256 words,
-// DEPTH * A_STRIDE <= 4096 words and DEPTH * C_STRIDE <= 8192 words
-// (for example DEPTH <= 2048 at N = 4, 1024 at N = 8); elaboration fails
-// otherwise.
+// W rows, Q rows and A units are N bytes packed little-endian into words
+// (byte p is lane p), A_STRIDE = next power of two of ceil(N / 4) words.
+// C rows are N INT32 words, C_STRIDE = next power of two of N words.
 //
-// While a run is in progress (BUSY) register reads work, but every write
-// and every buffer read gets a bus error, so the CPU cannot disturb a pass
-// or read a half-updated buffer. Unmapped addresses also return an error.
+// A START is refused (DONE and ERR set, nothing runs) if any operand of
+// the run would fall outside its buffer or cross from one half into the
+// other. While a run is in progress, writes to the run registers (CTRL to
+// C_BASE) and bus accesses to the halves the run owns get a bus error, and
+// while a DMA transfer is in progress so do writes to the DMA registers.
+// Everything else stays accessible. Unmapped addresses return an error.
 module sa_accel #(
-  parameter int N     = 4,
-  parameter int DEPTH = 256
+  parameter int N       = 4,
+  parameter int DEPTH   = 512,                            // C and Q rows
+  parameter int A_DEPTH = (N <= 4) ? 4096 : (N <= 8) ? 2048 : 1024,
+  parameter int W_TILES = (N <= 4) ? 128 : (N <= 8) ? 64 : 16
 ) (
   input  logic        clk_i,
   input  logic        rst_ni,
 
+  // Bus device port (CPU access)
   input  logic        req_i,
   input  logic [31:0] addr_i,
   input  logic        we_i,
@@ -59,6 +91,18 @@ module sa_accel #(
   output logic [31:0] rdata_o,
   output logic        err_o,
 
+  // Bus host port (DMA engine)
+  output logic        host_req_o,
+  input  logic        host_gnt_i,
+  output logic [31:0] host_addr_o,
+  output logic        host_we_o,
+  output logic [3:0]  host_be_o,
+  output logic [31:0] host_wdata_o,
+  input  logic        host_rvalid_i,
+  input  logic [31:0] host_rdata_i,
+  input  logic        host_err_i,
+
+  output logic        irq_o,
   output logic        busy_o
 );
 
@@ -66,105 +110,130 @@ module sa_accel #(
   localparam int A_WORDS  = (N + 3) / 4;
   localparam int A_SH     = (A_WORDS > 1) ? $clog2(A_WORDS) : 0;
   localparam int C_SH     = (N > 1) ? $clog2(N) : 0;
-  localparam int RAM_AW   = (DEPTH > 1) ? $clog2(DEPTH) : 1;
-  localparam int ROW_W    = $clog2(DEPTH + 1);   // holds 0..DEPTH
-  localparam int AB_W     = (A_WORDS > 1) ? A_SH : 1;
-  localparam int CB_W     = (N > 1) ? C_SH : 1;
-  localparam int PW       = (N > 1) ? $clog2(N) : 1;
-
-  localparam logic [31:0] ID = 32'h5341_0001;
-
-  // Each region must fit its fixed window, or rows past the end would
-  // alias other regions or fall outside the 64 kB device.
   localparam int A_STRIDE = 1 << A_SH;
   localparam int C_STRIDE = 1 << C_SH;
-  if (N < 1 || N > 255 || N * A_STRIDE * 4 > 'h400 ||
-      DEPTH < 1 || DEPTH > 65535 ||
-      DEPTH * A_STRIDE * 4 > 'h4000 || DEPTH * C_STRIDE * 4 > 'h8000) begin : g_bad_params
-    $error("sa_accel: N=%0d DEPTH=%0d does not fit the address map", N, DEPTH);
+  localparam int W_ROWS   = W_TILES * N;
+  localparam int N_SH     = C_SH;                         // N is a power of two
+  localparam int CAW      = $clog2(DEPTH);
+  localparam int AAW      = $clog2(A_DEPTH);
+  localparam int WAW      = $clog2(W_ROWS);
+  localparam int ROW_W    = $clog2(DEPTH + 1);            // holds 0..DEPTH
+
+  localparam logic [31:0] ID = 32'h5341_0002;
+
+  // Each region must fit its fixed window, and the buffers must split into
+  // two equal halves.
+  if (N < 1 || N > 16 || (1 << N_SH) != N ||
+      DEPTH < 2 || DEPTH > 65535 || (1 << CAW) != DEPTH ||
+      A_DEPTH < 2 || A_DEPTH > 32768 || (1 << AAW) != A_DEPTH ||
+      W_TILES < 2 || W_TILES > 32768 || (1 << $clog2(W_TILES)) != W_TILES ||
+      W_ROWS * A_STRIDE * 4 > 'h1C00 || DEPTH * A_STRIDE * 4 > 'h2000 ||
+      A_DEPTH * A_STRIDE * 4 > 'h4000 || DEPTH * C_STRIDE * 4 > 'h8000) begin : g_bad_params
+    $error("sa_accel: N=%0d DEPTH=%0d A_DEPTH=%0d W_TILES=%0d do not fit the address map",
+           N, DEPTH, A_DEPTH, W_TILES);
   end
 
-  localparam logic [7:0] REG_ID       = 8'h00;
-  localparam logic [7:0] REG_INFO     = 8'h01;
-  localparam logic [7:0] REG_CTRL     = 8'h02;
-  localparam logic [7:0] REG_STATUS   = 8'h03;
-  localparam logic [7:0] REG_ROWS     = 8'h04;
-  localparam logic [7:0] REG_RQ_MULT  = 8'h05;
-  localparam logic [7:0] REG_RQ_SHIFT = 8'h06;
-  localparam logic [7:0] REG_RQ_ZP    = 8'h07;
-  localparam logic [7:0] REG_RQ_RELU  = 8'h08;
-  localparam logic [7:0] REG_CYCLES   = 8'h09;
+  localparam logic [7:0] REG_ID         = 8'h00;
+  localparam logic [7:0] REG_INFO       = 8'h01;
+  localparam logic [7:0] REG_CTRL       = 8'h02;
+  localparam logic [7:0] REG_STATUS     = 8'h03;
+  localparam logic [7:0] REG_ROWS       = 8'h04;
+  localparam logic [7:0] REG_RQ_MULT    = 8'h05;
+  localparam logic [7:0] REG_RQ_SHIFT   = 8'h06;
+  localparam logic [7:0] REG_RQ_ZP      = 8'h07;
+  localparam logic [7:0] REG_RQ_RELU    = 8'h08;
+  localparam logic [7:0] REG_CYCLES     = 8'h09;
+  localparam logic [7:0] REG_INFO2      = 8'h0A;
+  localparam logic [7:0] REG_K          = 8'h0B;
+  localparam logic [7:0] REG_A_BASE     = 8'h0C;
+  localparam logic [7:0] REG_A_RSTRIDE  = 8'h0D;
+  localparam logic [7:0] REG_W_BASE     = 8'h0E;
+  localparam logic [7:0] REG_C_BASE     = 8'h0F;
+  localparam logic [7:0] REG_IRQ_EN     = 8'h10;
+  localparam logic [7:0] REG_BUSY_CYC   = 8'h11;
+  localparam logic [7:0] REG_DMA_CTRL   = 8'h14;
+  localparam logic [7:0] REG_DMA_EXT    = 8'h15;
+  localparam logic [7:0] REG_DMA_LOC    = 8'h16;
+  localparam logic [7:0] REG_DMA_BYTES  = 8'h17;
+  localparam logic [7:0] REG_DMA_ROWS   = 8'h18;
+  localparam logic [7:0] REG_DMA_EXT_ST = 8'h19;
+  localparam logic [7:0] REG_DMA_LOC_ST = 8'h1A;
 
   // ---------------------------------------------------------------------
-  // Address decode
+  // Address decode, shared by the bus port and the DMA engine
   // ---------------------------------------------------------------------
 
   typedef enum logic [2:0] {
     SelNone,
     SelReg,
     SelW,
+    SelQ,
     SelA,
     SelC
   } sel_e;
 
-  sel_e              sel;
-  logic [7:0]        reg_idx;
-  logic [11:0]       a_word;     // word index in the A window (16 kB)
-  logic [12:0]       c_word;     // word index in the C window (32 kB)
-  logic [7:0]        w_word;     // word index in the W window (1 kB)
-  logic [RAM_AW-1:0] bus_row;
-  logic [AB_W-1:0]   bus_abank;
-  logic [CB_W-1:0]   bus_cbank;
-  logic [PW-1:0]     bus_wrow;
-  logic              in_range;
+  typedef struct packed {
+    sel_e        sel;
+    logic [15:0] row;    // row (W, Q, C) or unit (A) in its buffer
+    logic [3:0]  bank;   // word within the row
+    logic        half;   // buffer half of row
+  } dec_t;
 
-  assign reg_idx = addr_i[9:2];
-  assign w_word  = addr_i[9:2];
-  assign a_word  = addr_i[13:2];
-  assign c_word  = addr_i[14:2];
+  function automatic logic reg_mapped(logic [7:0] idx);
+    return (idx <= REG_BUSY_CYC) || (idx >= REG_DMA_CTRL && idx <= REG_DMA_LOC_ST);
+  endfunction
 
-  always_comb begin
-    sel       = SelNone;
-    in_range  = 1'b0;
-    bus_row   = '0;
-    bus_abank = '0;
-    bus_cbank = '0;
-    bus_wrow  = '0;
+  /* verilator lint_off UNUSEDSIGNAL */
+  function automatic dec_t decode(logic [15:0] off);
+    dec_t        d;
+    logic [31:0] word, row, bank;
 
-    if (addr_i[15]) begin
-      // C buffer: word = row * C_STRIDE + lane
-      if ((32'(c_word) >> C_SH) < 32'(DEPTH) &&
-          (32'(c_word) & ((32'd1 << C_SH) - 1)) < 32'(N)) begin
-        sel       = SelC;
-        in_range  = 1'b1;
-        bus_row   = RAM_AW'(32'(c_word) >> C_SH);
-        bus_cbank = CB_W'(32'(c_word) & ((32'd1 << C_SH) - 1));
+    d = '{sel: SelNone, row: '0, bank: '0, half: 1'b0};
+    if (off[15]) begin
+      word = 32'(off[14:2]);
+      row  = word >> C_SH;
+      bank = word & 32'(C_STRIDE - 1);
+      if (row < 32'(DEPTH) && bank < 32'(N)) begin
+        d.sel  = SelC;
+        d.half = row[CAW-1];
       end
-    end else if (addr_i[14]) begin
-      // A buffer: word = row * A_STRIDE + bank
-      if ((32'(a_word) >> A_SH) < 32'(DEPTH) &&
-          (32'(a_word) & ((32'd1 << A_SH) - 1)) < 32'(A_WORDS)) begin
-        sel       = SelA;
-        in_range  = 1'b1;
-        bus_row   = RAM_AW'(32'(a_word) >> A_SH);
-        bus_abank = AB_W'(32'(a_word) & ((32'd1 << A_SH) - 1));
+    end else if (off[14]) begin
+      word = 32'(off[13:2]);
+      row  = word >> A_SH;
+      bank = word & 32'(A_STRIDE - 1);
+      if (row < 32'(A_DEPTH) && bank < 32'(A_WORDS)) begin
+        d.sel  = SelA;
+        d.half = row[AAW-1];
       end
-    end else if (addr_i[13:10] == 4'h1) begin
-      // Weight tile: word = row * A_STRIDE + bank
-      if ((32'(w_word) >> A_SH) < 32'(N) &&
-          (32'(w_word) & ((32'd1 << A_SH) - 1)) < 32'(A_WORDS)) begin
-        sel       = SelW;
-        in_range  = 1'b1;
-        bus_wrow  = PW'(32'(w_word) >> A_SH);
-        bus_abank = AB_W'(32'(w_word) & ((32'd1 << A_SH) - 1));
+    end else if (off[13]) begin
+      word = 32'(off[12:2]);
+      row  = word >> A_SH;
+      bank = word & 32'(A_STRIDE - 1);
+      if (row < 32'(DEPTH) && bank < 32'(A_WORDS)) begin
+        d.sel  = SelQ;
+        d.half = row[CAW-1];
       end
-    end else if (addr_i[13:10] == 4'h0) begin
-      if (reg_idx <= REG_CYCLES) begin
-        sel      = SelReg;
-        in_range = 1'b1;
+    end else if (off[12:10] != 3'b000) begin
+      word = 32'(off[12:2]) - 32'h100;
+      row  = word >> A_SH;
+      bank = word & 32'(A_STRIDE - 1);
+      if (row < 32'(W_ROWS) && bank < 32'(A_WORDS)) begin
+        d.sel  = SelW;
+        d.half = row[WAW-1];
+      end
+    end else begin
+      word = 32'(off[9:2]);
+      row  = '0;
+      bank = '0;
+      if (reg_mapped(off[9:2])) begin
+        d.sel = SelReg;
       end
     end
-  end
+    d.row  = row[15:0];
+    d.bank = bank[3:0];
+    return d;
+  endfunction
+  /* verilator lint_on UNUSEDSIGNAL */
 
   // ---------------------------------------------------------------------
   // Registers
@@ -172,32 +241,63 @@ module sa_accel #(
 
   typedef enum logic [1:0] {
     StIdle,
-    StLoadW,
     StRun
   } state_e;
 
   state_e             state_q;
   logic               busy;
-  logic               done_q;
+  logic               done_q, err_q;
   logic               mode_rq_q, mode_acc_zero_q;
   logic [ROW_W-1:0]   rows_q;
   logic signed [31:0] rq_mult_q, rq_zp_q;
   logic [5:0]         rq_shift_q;
   logic               rq_relu_q;
-  logic [31:0]        cycles_q;
-  logic [A_WORDS*32-1:0] w_q [N];
+  logic [31:0]        cycles_q, busy_cyc_q;
+  logic [15:0]        k_q, a_base_q, a_rstride_q, w_base_q, c_base_q;
+  logic [1:0]         irq_en_q;
+  logic               dma_dir_q;
+  logic [31:0]        dma_ext_q, dma_ext_st_q;
+  logic [15:0]        dma_loc_q, dma_bytes_q, dma_rows_q, dma_loc_st_q;
+  logic               dma_busy, dma_done, dma_err;
 
-  logic bus_err, bus_wr, bus_rd, start;
-  logic run_done;
+  // Halves the running sequencer owns.
+  logic [1:0]         own_w, own_a, own_c;
 
-  assign busy   = (state_q != StIdle);
-  assign busy_o = busy;
+  dec_t               bus_dec;
+  logic [7:0]         reg_idx;
+  logic               bus_locked, run_reg, dma_reg;
+  logic               bus_err, bus_wr, bus_rd, bus_buf, start, dma_start;
 
-  // Writes while busy, buffer reads while busy and unmapped addresses fail.
-  assign bus_err = req_i & (~in_range | (busy & (we_i | sel != SelReg)));
+  assign busy    = (state_q != StIdle);
+  assign busy_o  = busy;
+  assign bus_dec = decode(addr_i[15:0]);
+  assign reg_idx = addr_i[9:2];
+
+  always_comb begin
+    unique case (bus_dec.sel)
+      SelW:         bus_locked = own_w[bus_dec.half];
+      SelA:         bus_locked = own_a[bus_dec.half];
+      SelQ, SelC:   bus_locked = own_c[bus_dec.half];
+      default:      bus_locked = 1'b0;
+    endcase
+  end
+
+  assign run_reg = (reg_idx >= REG_CTRL && reg_idx <= REG_RQ_RELU) ||
+                   (reg_idx >= REG_K && reg_idx <= REG_C_BASE);
+  assign dma_reg = (reg_idx >= REG_DMA_CTRL && reg_idx <= REG_DMA_LOC_ST);
+
+  // Unmapped addresses, accesses to halves the run owns, and writes to
+  // registers of a busy run or DMA transfer fail.
+  assign bus_err = req_i & ((bus_dec.sel == SelNone) | bus_locked |
+                            (we_i & (bus_dec.sel == SelReg) &
+                             ((busy & run_reg) | (dma_busy & dma_reg))));
   assign bus_wr  = req_i & we_i & ~bus_err;
   assign bus_rd  = req_i & ~we_i & ~bus_err;
-  assign start   = bus_wr & (sel == SelReg) & (reg_idx == REG_CTRL) & be_i[0] & wdata_i[0];
+  assign bus_buf = req_i & ~bus_err & (bus_dec.sel != SelReg);
+  assign start     = bus_wr & (bus_dec.sel == SelReg) & (reg_idx == REG_CTRL) &
+                     be_i[0] & wdata_i[0];
+  assign dma_start = bus_wr & (bus_dec.sel == SelReg) & (reg_idx == REG_DMA_CTRL) &
+                     be_i[0] & wdata_i[0];
 
   function automatic logic [31:0] merge_be(logic [31:0] old, logic [31:0] wdata, logic [3:0] be);
     logic [31:0] r;
@@ -216,7 +316,20 @@ module sa_accel #(
       rq_shift_q      <= '0;
       rq_zp_q         <= '0;
       rq_relu_q       <= 1'b0;
-    end else if (bus_wr && sel == SelReg) begin
+      k_q             <= 16'(N);
+      a_base_q        <= '0;
+      a_rstride_q     <= 16'd1;
+      w_base_q        <= '0;
+      c_base_q        <= '0;
+      irq_en_q        <= '0;
+      dma_dir_q       <= 1'b0;
+      dma_ext_q       <= '0;
+      dma_loc_q       <= '0;
+      dma_bytes_q     <= '0;
+      dma_rows_q      <= '0;
+      dma_ext_st_q    <= '0;
+      dma_loc_st_q    <= '0;
+    end else if (bus_wr && bus_dec.sel == SelReg) begin
       unique case (reg_idx)
         REG_CTRL: begin
           if (be_i[0]) begin
@@ -229,181 +342,493 @@ module sa_accel #(
           v = merge_be(32'(rows_q), wdata_i, be_i);
           rows_q <= (v > 32'(DEPTH)) ? ROW_W'(DEPTH) : ROW_W'(v);
         end
-        REG_RQ_MULT:  rq_mult_q  <= merge_be(rq_mult_q, wdata_i, be_i);
-        REG_RQ_SHIFT: if (be_i[0]) rq_shift_q <= wdata_i[5:0];
-        REG_RQ_ZP:    rq_zp_q    <= merge_be(rq_zp_q, wdata_i, be_i);
-        REG_RQ_RELU:  if (be_i[0]) rq_relu_q <= wdata_i[0];
+        REG_RQ_MULT:    rq_mult_q    <= merge_be(rq_mult_q, wdata_i, be_i);
+        REG_RQ_SHIFT:   if (be_i[0]) rq_shift_q <= wdata_i[5:0];
+        REG_RQ_ZP:      rq_zp_q      <= merge_be(rq_zp_q, wdata_i, be_i);
+        REG_RQ_RELU:    if (be_i[0]) rq_relu_q <= wdata_i[0];
+        REG_K:          k_q          <= 16'(merge_be(32'(k_q), wdata_i, be_i));
+        REG_A_BASE:     a_base_q     <= 16'(merge_be(32'(a_base_q), wdata_i, be_i));
+        REG_A_RSTRIDE:  a_rstride_q  <= 16'(merge_be(32'(a_rstride_q), wdata_i, be_i));
+        REG_W_BASE:     w_base_q     <= 16'(merge_be(32'(w_base_q), wdata_i, be_i));
+        REG_C_BASE:     c_base_q     <= 16'(merge_be(32'(c_base_q), wdata_i, be_i));
+        REG_IRQ_EN:     if (be_i[0]) irq_en_q <= wdata_i[1:0];
+        REG_DMA_CTRL:   if (be_i[0]) dma_dir_q <= wdata_i[1];
+        REG_DMA_EXT:    dma_ext_q    <= merge_be(dma_ext_q, wdata_i, be_i);
+        REG_DMA_LOC:    dma_loc_q    <= 16'(merge_be(32'(dma_loc_q), wdata_i, be_i));
+        REG_DMA_BYTES:  dma_bytes_q  <= 16'(merge_be(32'(dma_bytes_q), wdata_i, be_i));
+        REG_DMA_ROWS:   dma_rows_q   <= 16'(merge_be(32'(dma_rows_q), wdata_i, be_i));
+        REG_DMA_EXT_ST: dma_ext_st_q <= merge_be(dma_ext_st_q, wdata_i, be_i);
+        REG_DMA_LOC_ST: dma_loc_st_q <= 16'(merge_be(32'(dma_loc_st_q), wdata_i, be_i));
         default: ;
       endcase
     end
   end
 
-  // Weight tile registers.
-  for (genvar p = 0; p < N; p++) begin : g_wreg
-    for (genvar b = 0; b < A_WORDS; b++) begin : g_word
-      always_ff @(posedge clk_i or negedge rst_ni) begin
-        if (!rst_ni) begin
-          w_q[p][b*32 +: 32] <= '0;
-        end else if (bus_wr && sel == SelW && bus_wrow == PW'(p) &&
-                     bus_abank == AB_W'(b)) begin
-          w_q[p][b*32 +: 32] <= merge_be(w_q[p][b*32 +: 32], wdata_i, be_i);
-        end
-      end
-    end
-  end
+  // ---------------------------------------------------------------------
+  // Run set-up: pass count, last-pass lanes and the range check
+  // ---------------------------------------------------------------------
 
-  always_ff @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni) begin
-      done_q   <= 1'b0;
-      cycles_q <= '0;
-    end else if (start) begin
-      done_q   <= 1'b0;
-      cycles_q <= '0;
-    end else if (busy) begin
-      cycles_q <= cycles_q + 32'd1;
-      if (run_done) begin
-        done_q <= 1'b1;
-      end
-    end
-  end
+  logic [15:0] passes;     // P
+  logic [15:0] kv_last;    // valid lanes in the last pass, 0..N
+  logic [33:0] w_last, a_last, c_last;
+  logic        range_ok;
+
+  assign passes  = (k_q == '0) ? 16'd1 : 16'((32'(k_q) + N - 1) >> N_SH);
+  assign kv_last = (k_q == '0) ? 16'd0 : 16'(((32'(k_q) - 1) & (N - 1)) + 1);
+  assign w_last  = 34'(w_base_q) + 34'(passes) - 34'd1;
+  assign a_last  = 34'(a_base_q) + (34'(rows_q) - 34'd1) * 34'(a_rstride_q) + 34'(passes) - 34'd1;
+  assign c_last  = 34'(c_base_q) + 34'(rows_q) - 34'd1;
+
+  // Every operand inside its buffer and in the half its first row is in.
+  assign range_ok = (rows_q == '0) ||
+                    (w_last < 34'(W_TILES) &&
+                     (w_last[$clog2(W_TILES)-1] == w_base_q[$clog2(W_TILES)-1]) &&
+                     a_last < 34'(A_DEPTH) && (a_last[AAW-1] == a_base_q[AAW-1]) &&
+                     c_last < 34'(DEPTH) && (c_last[CAW-1] == c_base_q[CAW-1]));
 
   // ---------------------------------------------------------------------
   // Buffers
   // ---------------------------------------------------------------------
 
-  // A buffer: A_WORDS banks of DEPTH x 32, bank b holds bytes 4b..4b+3 of
-  // each row. C buffer: N banks of DEPTH x 32, bank j holds lane j.
-  logic [A_WORDS-1:0]    a_we, a_re;
-  logic [RAM_AW-1:0]     a_waddr, a_raddr;
-  logic [3:0]            a_wbe   [A_WORDS];
-  logic [31:0]           a_wdata [A_WORDS];
-  logic [A_WORDS*32-1:0] a_rdata;
+  // W: A_WORDS banks of W_ROWS x 32, bank b holds bytes 4b..4b+3 of each
+  // row. Q and A likewise, with DEPTH rows and A_DEPTH units. C: N banks of
+  // DEPTH x 32, bank j holds lane j.
+  logic               w_s_re;
+  logic [WAW-1:0]     w_s_raddr;
+  logic [A_WORDS*32-1:0] w_s_rdata;
+  logic               a_s_re;
+  logic [AAW-1:0]     a_s_raddr;
+  logic [A_WORDS*32-1:0] a_s_rdata;
+  logic               c_s_re, c_s_we;
+  logic [CAW-1:0]     c_s_raddr, c_s_waddr;
+  logic [N-1:0][31:0] c_s_rdata, c_s_wdata;
+  logic               q_s_we;
+  logic [CAW-1:0]     q_s_waddr;
+  logic [A_WORDS*32-1:0] q_s_wdata;
 
-  logic [N-1:0]          c_we, c_re;
-  logic [RAM_AW-1:0]     c_waddr, c_raddr;
-  logic [3:0]            c_wbe   [N];
-  logic [31:0]           c_wdata [N];
-  logic [N-1:0][31:0]    c_rdata;
+  // External port (bus or DMA), one word per cycle
+  dec_t               e_dec;
+  logic               e_we, e_re;
+  logic [3:0]         e_wbe;
+  logic [31:0]        e_wdata;
+  logic [31:0]        w_e_rdata [A_WORDS];
+  logic [31:0]        a_e_rdata [A_WORDS];
+  logic [31:0]        q_e_rdata [A_WORDS];
+  logic [31:0]        c_e_rdata [N];
+
+  for (genvar b = 0; b < A_WORDS; b++) begin : g_wbuf
+    pp_ram #(
+      .WIDTH(32),
+      .DEPTH(W_ROWS)
+    ) u_ram (
+      .clk_i,
+      .rst_ni,
+      .own_i    (own_w),
+      .s_we_i   (1'b0),
+      .s_waddr_i('0),
+      .s_wbe_i  ('0),
+      .s_wdata_i('0),
+      .s_re_i   (w_s_re),
+      .s_raddr_i(w_s_raddr),
+      .s_rdata_o(w_s_rdata[b*32 +: 32]),
+      .e_we_i   (e_we & (e_dec.sel == SelW) & (e_dec.bank == 4'(b))),
+      .e_waddr_i(WAW'(e_dec.row)),
+      .e_wbe_i  (e_wbe),
+      .e_wdata_i(e_wdata),
+      .e_re_i   (e_re & (e_dec.sel == SelW) & (e_dec.bank == 4'(b))),
+      .e_raddr_i(WAW'(e_dec.row)),
+      .e_rdata_o(w_e_rdata[b])
+    );
+  end
 
   for (genvar b = 0; b < A_WORDS; b++) begin : g_abuf
-    sdp_ram #(
+    pp_ram #(
+      .WIDTH(32),
+      .DEPTH(A_DEPTH)
+    ) u_ram (
+      .clk_i,
+      .rst_ni,
+      .own_i    (own_a),
+      .s_we_i   (1'b0),
+      .s_waddr_i('0),
+      .s_wbe_i  ('0),
+      .s_wdata_i('0),
+      .s_re_i   (a_s_re),
+      .s_raddr_i(a_s_raddr),
+      .s_rdata_o(a_s_rdata[b*32 +: 32]),
+      .e_we_i   (e_we & (e_dec.sel == SelA) & (e_dec.bank == 4'(b))),
+      .e_waddr_i(AAW'(e_dec.row)),
+      .e_wbe_i  (e_wbe),
+      .e_wdata_i(e_wdata),
+      .e_re_i   (e_re & (e_dec.sel == SelA) & (e_dec.bank == 4'(b))),
+      .e_raddr_i(AAW'(e_dec.row)),
+      .e_rdata_o(a_e_rdata[b])
+    );
+  end
+
+  for (genvar b = 0; b < A_WORDS; b++) begin : g_qbuf
+    logic [31:0] unused_q_s_rdata;
+
+    pp_ram #(
       .WIDTH(32),
       .DEPTH(DEPTH)
     ) u_ram (
       .clk_i,
-      .we_i   (a_we[b]),
-      .waddr_i(a_waddr),
-      .wbe_i  (a_wbe[b]),
-      .wdata_i(a_wdata[b]),
-      .re_i   (a_re[b]),
-      .raddr_i(a_raddr),
-      .rdata_o(a_rdata[b*32 +: 32])
+      .rst_ni,
+      .own_i    (own_c),
+      .s_we_i   (q_s_we),
+      .s_waddr_i(q_s_waddr),
+      .s_wbe_i  (4'hF),
+      .s_wdata_i(q_s_wdata[b*32 +: 32]),
+      .s_re_i   (1'b0),
+      .s_raddr_i('0),
+      .s_rdata_o(unused_q_s_rdata),
+      .e_we_i   (e_we & (e_dec.sel == SelQ) & (e_dec.bank == 4'(b))),
+      .e_waddr_i(CAW'(e_dec.row)),
+      .e_wbe_i  (e_wbe),
+      .e_wdata_i(e_wdata),
+      .e_re_i   (e_re & (e_dec.sel == SelQ) & (e_dec.bank == 4'(b))),
+      .e_raddr_i(CAW'(e_dec.row)),
+      .e_rdata_o(q_e_rdata[b])
     );
   end
 
   for (genvar j = 0; j < N; j++) begin : g_cbuf
-    sdp_ram #(
+    pp_ram #(
       .WIDTH(32),
       .DEPTH(DEPTH)
     ) u_ram (
       .clk_i,
-      .we_i   (c_we[j]),
-      .waddr_i(c_waddr),
-      .wbe_i  (c_wbe[j]),
-      .wdata_i(c_wdata[j]),
-      .re_i   (c_re[j]),
-      .raddr_i(c_raddr),
-      .rdata_o(c_rdata[j])
+      .rst_ni,
+      .own_i    (own_c),
+      .s_we_i   (c_s_we),
+      .s_waddr_i(c_s_waddr),
+      .s_wbe_i  (4'hF),
+      .s_wdata_i(c_s_wdata[j]),
+      .s_re_i   (c_s_re),
+      .s_raddr_i(c_s_raddr),
+      .s_rdata_o(c_s_rdata[j]),
+      .e_we_i   (e_we & (e_dec.sel == SelC) & (e_dec.bank == 4'(j))),
+      .e_waddr_i(CAW'(e_dec.row)),
+      .e_wbe_i  (e_wbe),
+      .e_wdata_i(e_wdata),
+      .e_re_i   (e_re & (e_dec.sel == SelC) & (e_dec.bank == 4'(j))),
+      .e_raddr_i(CAW'(e_dec.row)),
+      .e_rdata_o(c_e_rdata[j])
     );
   end
+
+  // ---------------------------------------------------------------------
+  // DMA engine and the external buffer port
+  // ---------------------------------------------------------------------
+
+  logic        dma_lreq, dma_lgnt, dma_lerr, dma_lwe;
+  logic [15:0] dma_laddr;
+  logic [31:0] dma_lwdata, dma_lrdata;
+  dec_t        dma_dec;
+  logic        dma_locked;
+
+  assign dma_dec = decode(dma_laddr);
+
+  always_comb begin
+    unique case (dma_dec.sel)
+      SelW:       dma_locked = own_w[dma_dec.half];
+      SelA:       dma_locked = own_a[dma_dec.half];
+      SelQ, SelC: dma_locked = own_c[dma_dec.half];
+      default:    dma_locked = 1'b0;
+    endcase
+  end
+
+  // The CPU has the buffers first; the DMA engine waits a cycle. The DMA
+  // engine may only reach the buffers, never the registers.
+  assign dma_lgnt = ~bus_buf;
+  assign dma_lerr = (dma_dec.sel == SelNone) | (dma_dec.sel == SelReg) | dma_locked;
+
+  always_comb begin
+    if (bus_buf) begin
+      e_dec   = bus_dec;
+      e_we    = we_i;
+      e_re    = ~we_i;
+      e_wbe   = be_i;
+      e_wdata = wdata_i;
+    end else begin
+      e_dec   = dma_dec;
+      e_we    = dma_lreq & ~dma_lerr & dma_lwe;
+      e_re    = dma_lreq & ~dma_lerr & ~dma_lwe;
+      e_wbe   = 4'hF;
+      e_wdata = dma_lwdata;
+    end
+  end
+
+  // Read data of the external port, for whoever read last cycle.
+  sel_e       e_rsel_q;
+  logic [3:0] e_rbank_q;
+  logic [31:0] e_rdata;
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      e_rsel_q  <= SelNone;
+      e_rbank_q <= '0;
+    end else if (e_re) begin
+      e_rsel_q  <= e_dec.sel;
+      e_rbank_q <= e_dec.bank;
+    end
+  end
+
+  always_comb begin
+    unique case (e_rsel_q)
+      SelW:    e_rdata = w_e_rdata[32'(e_rbank_q) % A_WORDS];
+      SelA:    e_rdata = a_e_rdata[32'(e_rbank_q) % A_WORDS];
+      SelQ:    e_rdata = q_e_rdata[32'(e_rbank_q) % A_WORDS];
+      SelC:    e_rdata = c_e_rdata[32'(e_rbank_q) % N];
+      default: e_rdata = '0;
+    endcase
+  end
+
+  assign dma_lrdata = e_rdata;
+
+  sa_dma u_dma (
+    .clk_i,
+    .rst_ni,
+    .start_i      (dma_start),
+    .dir_i        (wdata_i[1]),
+    .ext_i        (dma_ext_q),
+    .loc_i        (dma_loc_q),
+    .bytes_i      (dma_bytes_q),
+    .rows_i       (dma_rows_q),
+    .ext_stride_i (dma_ext_st_q),
+    .loc_stride_i (dma_loc_st_q),
+    .busy_o       (dma_busy),
+    .done_o       (dma_done),
+    .err_o        (dma_err),
+    .host_req_o,
+    .host_gnt_i,
+    .host_addr_o,
+    .host_we_o,
+    .host_be_o,
+    .host_wdata_o,
+    .host_rvalid_i,
+    .host_rdata_i,
+    .host_err_i,
+    .loc_req_o    (dma_lreq),
+    .loc_gnt_i    (dma_lgnt),
+    .loc_err_i    (dma_lerr),
+    .loc_we_o     (dma_lwe),
+    .loc_addr_o   (dma_laddr),
+    .loc_wdata_o  (dma_lwdata),
+    .loc_rdata_i  (dma_lrdata)
+  );
 
   // ---------------------------------------------------------------------
   // Sequencer
   // ---------------------------------------------------------------------
 
-  logic                     w_valid, w_ready, w_fire;
+  // Items go to the core in order: N weight beats of tile W_BASE + p, then
+  // the ROWS rows of pass p, for p < P. Each item is read from the buffers
+  // a cycle before it is offered (slot). A row of pass p > 0 reads the C
+  // row that pass p - 1 wrote, so it is only issued once that write is
+  // done: rows issued < rows written + ROWS.
+  logic [15:0]       p_q, kv_last_q;
+  logic              all_issued_q;
+  logic              is_w_q;           // issuing weight beats
+  logic [15:0]       is_pass_q;
+  logic [N_SH:0]     is_beat_q;
+  logic [ROW_W-1:0]  is_row_q;
+  logic [WAW-1:0]    w_addr_q;
+  logic [31:0]       a_addr_q, a_pass_addr_q;
+  logic [31:0]       rd_n_q, wr_n_q;
+  logic [ROW_W-1:0]  wr_row_q, q_row_q;
+  logic [15:0]       wr_pass_q;
+
+  logic              slot_v_q, slot_w_q, slot_zero_q, slot_last_q;
+  logic              issue, slot_fire;
+
+  logic                     w_valid, w_ready;
   logic [N-1:0][7:0]        w_data;
-  logic                     a_valid_q, a_ready, a_fire;
+  logic                     a_valid, a_ready;
   logic [N-1:0][7:0]        a_data;
   logic [N-1:0][ACC_W-1:0]  a_acc;
   logic                     c_valid;
   logic [N-1:0][ACC_W-1:0]  c_data;
-  logic                     rq_in_ready, rq_out_valid;
+  logic                     rq_in_valid, rq_in_ready, rq_out_valid;
   logic [N-1:0][7:0]        rq_out_data;
   logic                     core_busy;
+  logic                     run_done, last_wr_pass;
 
-  logic [PW-1:0]    w_cnt_q;
-  logic [ROW_W-1:0] rd_cnt_q, wr_cnt_q, q_cnt_q;
-  logic             issue;
+  assign w_valid   = slot_v_q & slot_w_q;
+  assign a_valid   = slot_v_q & ~slot_w_q;
+  assign slot_fire = slot_v_q & (slot_w_q ? w_ready : a_ready);
+  assign issue     = (state_q == StRun) & ~all_issued_q & (~slot_v_q | slot_fire) &
+                     (is_w_q | (rd_n_q < wr_n_q + 32'(rows_q)));
 
-  assign w_valid = (state_q == StLoadW);
-  assign w_fire  = w_valid & w_ready;
-  for (genvar x = 0; x < N; x++) begin : g_wdata
-    assign w_data[x] = w_q[w_cnt_q][x*8 +: 8];
+  for (genvar x = 0; x < N; x++) begin : g_slot_data
+    assign w_data[x] = w_s_rdata[x*8 +: 8];
+    assign a_data[x] = (slot_last_q && 16'(x) >= kv_last_q) ? 8'h00 : a_s_rdata[x*8 +: 8];
+    assign a_acc[x]  = slot_zero_q ? '0 : c_s_rdata[x];
   end
 
-  // Rows are read from the buffers one cycle ahead. A read is issued when
-  // the output slot is free or being emptied this cycle; the RAM outputs
-  // hold their value until the next read, so a stalled row stays put.
-  assign issue  = (state_q == StRun) & (rd_cnt_q < rows_q) & (~a_valid_q | a_fire);
-  assign a_fire = a_valid_q & a_ready;
+  // Buffer reads of the sequencer
+  assign w_s_re    = issue & is_w_q;
+  assign w_s_raddr = w_addr_q;
+  assign a_s_re    = issue & ~is_w_q;
+  assign a_s_raddr = AAW'(a_addr_q);
+  assign c_s_re    = issue & ~is_w_q & ~((is_pass_q == '0) & mode_acc_zero_q);
+  assign c_s_raddr = CAW'(32'(c_base_q) + 32'(is_row_q));
 
-  for (genvar x = 0; x < N; x++) begin : g_adata
-    assign a_data[x] = a_rdata[x*8 +: 8];
-    assign a_acc[x]  = mode_acc_zero_q ? '0 : c_rdata[x];
+  // Results
+  assign last_wr_pass = (wr_pass_q == p_q - 1'b1);
+  assign c_s_we       = c_valid;
+  assign c_s_waddr    = CAW'(32'(c_base_q) + 32'(wr_row_q));
+  assign c_s_wdata    = c_data;
+  assign rq_in_valid  = c_valid & mode_rq_q & last_wr_pass;
+  assign q_s_we       = rq_out_valid;
+  assign q_s_waddr    = CAW'(32'(c_base_q) + 32'(q_row_q));
+  always_comb begin
+    q_s_wdata = '0;
+    for (int x = 0; x < N; x++) begin
+      q_s_wdata[x*8 +: 8] = rq_out_data[x];
+    end
   end
 
-  assign run_done = (state_q == StRun) & ~a_valid_q & (rd_cnt_q == rows_q) &
-                    (wr_cnt_q == rows_q) & (~mode_rq_q | (q_cnt_q == rows_q));
+  assign run_done = (state_q == StRun) & all_issued_q & ~slot_v_q & (wr_pass_q == p_q) &
+                    (~mode_rq_q | (q_row_q == rows_q));
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      state_q   <= StIdle;
-      w_cnt_q   <= '0;
-      rd_cnt_q  <= '0;
-      wr_cnt_q  <= '0;
-      q_cnt_q   <= '0;
-      a_valid_q <= 1'b0;
+      state_q       <= StIdle;
+      done_q        <= 1'b0;
+      err_q         <= 1'b0;
+      own_w         <= '0;
+      own_a         <= '0;
+      own_c         <= '0;
+      p_q           <= '0;
+      kv_last_q     <= '0;
+      all_issued_q  <= 1'b0;
+      is_w_q        <= 1'b0;
+      is_pass_q     <= '0;
+      is_beat_q     <= '0;
+      is_row_q      <= '0;
+      w_addr_q      <= '0;
+      a_addr_q      <= '0;
+      a_pass_addr_q <= '0;
+      rd_n_q        <= '0;
+      wr_n_q        <= '0;
+      wr_row_q      <= '0;
+      wr_pass_q     <= '0;
+      q_row_q       <= '0;
+      slot_v_q      <= 1'b0;
+      slot_w_q      <= 1'b0;
+      slot_zero_q   <= 1'b0;
+      slot_last_q   <= 1'b0;
     end else begin
       unique case (state_q)
         StIdle: begin
           if (start) begin
-            state_q  <= StLoadW;
-            w_cnt_q  <= '0;
-            rd_cnt_q <= '0;
-            wr_cnt_q <= '0;
-            q_cnt_q  <= '0;
-          end
-        end
-        StLoadW: begin
-          if (w_fire) begin
-            w_cnt_q <= w_cnt_q + 1'b1;
-            if (w_cnt_q == PW'(N - 1)) begin
-              state_q <= StRun;
+            done_q <= 1'b0;
+            err_q  <= 1'b0;
+            if (!range_ok) begin
+              done_q <= 1'b1;
+              err_q  <= 1'b1;
+            end else if (rows_q == '0) begin
+              done_q <= 1'b1;
+            end else begin
+              state_q       <= StRun;
+              own_w         <= 2'b01 << w_base_q[$clog2(W_TILES)-1];
+              own_a         <= 2'b01 << a_base_q[AAW-1];
+              own_c         <= 2'b01 << c_base_q[CAW-1];
+              p_q           <= passes;
+              kv_last_q     <= kv_last;
+              all_issued_q  <= 1'b0;
+              is_w_q        <= 1'b1;
+              is_pass_q     <= '0;
+              is_beat_q     <= '0;
+              is_row_q      <= '0;
+              w_addr_q      <= WAW'(32'(w_base_q) << N_SH);
+              a_addr_q      <= 32'(a_base_q);
+              a_pass_addr_q <= 32'(a_base_q);
+              rd_n_q        <= '0;
+              wr_n_q        <= '0;
+              wr_row_q      <= '0;
+              wr_pass_q     <= '0;
+              q_row_q       <= '0;
             end
           end
         end
         StRun: begin
           if (issue) begin
-            rd_cnt_q <= rd_cnt_q + 1'b1;
+            slot_v_q    <= 1'b1;
+            slot_w_q    <= is_w_q;
+            slot_zero_q <= (is_pass_q == '0) & mode_acc_zero_q;
+            slot_last_q <= (is_pass_q == p_q - 1'b1);
+            if (is_w_q) begin
+              w_addr_q <= w_addr_q + 1'b1;
+              if (is_beat_q == (N_SH+1)'(N - 1)) begin
+                is_beat_q <= '0;
+                is_w_q    <= 1'b0;
+              end else begin
+                is_beat_q <= is_beat_q + 1'b1;
+              end
+            end else begin
+              rd_n_q <= rd_n_q + 1'b1;
+              if (is_row_q == rows_q - 1'b1) begin
+                is_row_q      <= '0;
+                is_w_q        <= 1'b1;
+                is_pass_q     <= is_pass_q + 1'b1;
+                a_addr_q      <= a_pass_addr_q + 1;
+                a_pass_addr_q <= a_pass_addr_q + 1;
+                if (is_pass_q == p_q - 1'b1) begin
+                  all_issued_q <= 1'b1;
+                end
+              end else begin
+                is_row_q <= is_row_q + 1'b1;
+                a_addr_q <= a_addr_q + 32'(a_rstride_q);
+              end
+            end
+          end else if (slot_fire) begin
+            slot_v_q <= 1'b0;
           end
-          if (issue) begin
-            a_valid_q <= 1'b1;
-          end else if (a_fire) begin
-            a_valid_q <= 1'b0;
-          end
+
           if (c_valid) begin
-            wr_cnt_q <= wr_cnt_q + 1'b1;
+            wr_n_q <= wr_n_q + 1'b1;
+            if (wr_row_q == rows_q - 1'b1) begin
+              wr_row_q  <= '0;
+              wr_pass_q <= wr_pass_q + 1'b1;
+            end else begin
+              wr_row_q <= wr_row_q + 1'b1;
+            end
           end
           if (rq_out_valid) begin
-            q_cnt_q <= q_cnt_q + 1'b1;
+            q_row_q <= q_row_q + 1'b1;
           end
+
           if (run_done) begin
             state_q <= StIdle;
+            done_q  <= 1'b1;
+            own_w   <= '0;
+            own_a   <= '0;
+            own_c   <= '0;
           end
         end
         default: state_q <= StIdle;
       endcase
+    end
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      cycles_q   <= '0;
+      busy_cyc_q <= '0;
+    end else begin
+      if (start) begin
+        cycles_q <= '0;
+      end else if (busy) begin
+        cycles_q <= cycles_q + 32'd1;
+      end
+      if (bus_wr && bus_dec.sel == SelReg && reg_idx == REG_BUSY_CYC) begin
+        busy_cyc_q <= '0;
+      end else if (busy) begin
+        busy_cyc_q <= busy_cyc_q + 32'd1;
+      end
     end
   end
 
@@ -417,7 +842,7 @@ module sa_accel #(
     .w_valid_i(w_valid),
     .w_ready_o(w_ready),
     .w_data_i (w_data),
-    .a_valid_i(a_valid_q),
+    .a_valid_i(a_valid),
     .a_ready_o(a_ready),
     .a_data_i (a_data),
     .a_acc_i  (a_acc),
@@ -436,7 +861,7 @@ module sa_accel #(
     .shift_i     (rq_shift_q),
     .zero_point_i(rq_zp_q),
     .relu_i      (rq_relu_q),
-    .in_valid_i  (c_valid & mode_rq_q),
+    .in_valid_i  (rq_in_valid),
     .in_ready_o  (rq_in_ready),
     .in_data_i   (c_data),
     .out_valid_o (rq_out_valid),
@@ -444,115 +869,74 @@ module sa_accel #(
     .out_data_o  (rq_out_data)
   );
 
-  // ---------------------------------------------------------------------
-  // Buffer port muxing. The bus only reaches the buffers while idle, the
-  // sequencer only while busy.
-  // ---------------------------------------------------------------------
-
-  always_comb begin
-    for (int b = 0; b < A_WORDS; b++) begin
-      if (busy) begin
-        a_we[b]    = rq_out_valid;
-        a_wbe[b]   = 4'hF;
-        a_wdata[b] = '0;
-        for (int k = 0; k < 4; k++) begin
-          if (b * 4 + k < N) begin
-            a_wdata[b][k*8 +: 8] = rq_out_data[b*4 + k];
-          end
-        end
-        a_re[b]    = issue;
-      end else begin
-        a_we[b]    = bus_wr & (sel == SelA) & (bus_abank == AB_W'(b));
-        a_wbe[b]   = be_i;
-        a_wdata[b] = wdata_i;
-        a_re[b]    = bus_rd & (sel == SelA) & (bus_abank == AB_W'(b));
-      end
-    end
-    a_waddr = busy ? RAM_AW'(q_cnt_q)  : bus_row;
-    a_raddr = busy ? RAM_AW'(rd_cnt_q) : bus_row;
-
-    for (int j = 0; j < N; j++) begin
-      if (busy) begin
-        c_we[j]    = c_valid;
-        c_wbe[j]   = 4'hF;
-        c_wdata[j] = c_data[j];
-        c_re[j]    = issue & ~mode_acc_zero_q;
-      end else begin
-        c_we[j]    = bus_wr & (sel == SelC) & (bus_cbank == CB_W'(j));
-        c_wbe[j]   = be_i;
-        c_wdata[j] = wdata_i;
-        c_re[j]    = bus_rd & (sel == SelC) & (bus_cbank == CB_W'(j));
-      end
-    end
-    c_waddr = busy ? RAM_AW'(wr_cnt_q) : bus_row;
-    c_raddr = busy ? RAM_AW'(rd_cnt_q) : bus_row;
-  end
+  assign irq_o = (irq_en_q[0] & done_q) | (irq_en_q[1] & dma_done);
 
   // ---------------------------------------------------------------------
   // Bus response, one cycle after the request
   // ---------------------------------------------------------------------
 
-  logic [31:0]     reg_rdata;
-  logic            rvalid_q, err_q;
-  sel_e            rsel_q;
-  logic [AB_W-1:0] rabank_q;
-  logic [CB_W-1:0] rcbank_q;
-  logic [31:0]     rreg_q;
+  logic [31:0] reg_rdata;
+  logic        rvalid_q, err_q2, rbuf_q;
+  logic [31:0] rreg_q;
 
   always_comb begin
-    reg_rdata = '0;
-    if (sel == SelW) begin
-      reg_rdata = w_q[bus_wrow][32'(bus_abank)*32 +: 32];
-    end else begin
-      unique case (reg_idx)
-        REG_ID:       reg_rdata = ID;
-        REG_INFO:     reg_rdata = {16'(DEPTH), 8'h00, 8'(N)};
-        REG_CTRL:     reg_rdata = {29'b0, mode_acc_zero_q, mode_rq_q, 1'b0};
-        REG_STATUS:   reg_rdata = {30'b0, done_q, busy};
-        REG_ROWS:     reg_rdata = 32'(rows_q);
-        REG_RQ_MULT:  reg_rdata = rq_mult_q;
-        REG_RQ_SHIFT: reg_rdata = 32'(rq_shift_q);
-        REG_RQ_ZP:    reg_rdata = rq_zp_q;
-        REG_RQ_RELU:  reg_rdata = 32'(rq_relu_q);
-        REG_CYCLES:   reg_rdata = cycles_q;
-        default:      reg_rdata = '0;
-      endcase
-    end
+    unique case (reg_idx)
+      REG_ID:         reg_rdata = ID;
+      REG_INFO:       reg_rdata = {16'(DEPTH), 8'h00, 8'(N)};
+      REG_CTRL:       reg_rdata = {29'b0, mode_acc_zero_q, mode_rq_q, 1'b0};
+      REG_STATUS:     reg_rdata = {21'b0, dma_err, dma_done, dma_busy,
+                                   5'b0, err_q, done_q, busy};
+      REG_ROWS:       reg_rdata = 32'(rows_q);
+      REG_RQ_MULT:    reg_rdata = rq_mult_q;
+      REG_RQ_SHIFT:   reg_rdata = 32'(rq_shift_q);
+      REG_RQ_ZP:      reg_rdata = rq_zp_q;
+      REG_RQ_RELU:    reg_rdata = 32'(rq_relu_q);
+      REG_CYCLES:     reg_rdata = cycles_q;
+      REG_INFO2:      reg_rdata = {16'(W_TILES), 16'(A_DEPTH)};
+      REG_K:          reg_rdata = 32'(k_q);
+      REG_A_BASE:     reg_rdata = 32'(a_base_q);
+      REG_A_RSTRIDE:  reg_rdata = 32'(a_rstride_q);
+      REG_W_BASE:     reg_rdata = 32'(w_base_q);
+      REG_C_BASE:     reg_rdata = 32'(c_base_q);
+      REG_IRQ_EN:     reg_rdata = 32'(irq_en_q);
+      REG_BUSY_CYC:   reg_rdata = busy_cyc_q;
+      REG_DMA_CTRL:   reg_rdata = {30'b0, dma_dir_q, 1'b0};
+      REG_DMA_EXT:    reg_rdata = dma_ext_q;
+      REG_DMA_LOC:    reg_rdata = 32'(dma_loc_q);
+      REG_DMA_BYTES:  reg_rdata = 32'(dma_bytes_q);
+      REG_DMA_ROWS:   reg_rdata = 32'(dma_rows_q);
+      REG_DMA_EXT_ST: reg_rdata = dma_ext_st_q;
+      REG_DMA_LOC_ST: reg_rdata = 32'(dma_loc_st_q);
+      default:        reg_rdata = '0;
+    endcase
   end
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       rvalid_q <= 1'b0;
-      err_q    <= 1'b0;
-      rsel_q   <= SelNone;
-      rabank_q <= '0;
-      rcbank_q <= '0;
+      err_q2   <= 1'b0;
+      rbuf_q   <= 1'b0;
       rreg_q   <= '0;
     end else begin
       rvalid_q <= req_i;
       if (req_i) begin
-        err_q    <= bus_err;
-        rsel_q   <= (bus_err | we_i) ? SelNone : sel;
-        rabank_q <= bus_abank;
-        rcbank_q <= bus_cbank;
-        rreg_q   <= reg_rdata;
+        err_q2 <= bus_err;
+        rbuf_q <= bus_rd & (bus_dec.sel != SelReg);
+        rreg_q <= (we_i | bus_err) ? '0 : reg_rdata;
       end
     end
   end
 
-  always_comb begin
-    unique case (rsel_q)
-      SelReg, SelW: rdata_o = rreg_q;
-      SelA:         rdata_o = a_rdata[32'(rabank_q)*32 +: 32];
-      SelC:         rdata_o = c_rdata[rcbank_q];
-      default:      rdata_o = '0;
-    endcase
+  assign rdata_o  = rbuf_q ? e_rdata : rreg_q;
+  assign rvalid_o = rvalid_q;
+  assign err_o    = err_q2;
+
+  if (N % 4 != 0) begin : g_unused_lanes
+    logic unused_lanes;
+    assign unused_lanes = ^{w_s_rdata[A_WORDS*32-1:N*8], a_s_rdata[A_WORDS*32-1:N*8]};
   end
 
-  assign rvalid_o = rvalid_q;
-  assign err_o    = err_q;
-
   logic unused;
-  assign unused = ^{addr_i[31:16], addr_i[1:0], core_busy, rq_in_ready};
+  assign unused = ^{addr_i[31:16], addr_i[1:0], core_busy, rq_in_ready, e_dec.half};
 
 endmodule

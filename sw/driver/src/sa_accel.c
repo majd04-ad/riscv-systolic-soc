@@ -12,18 +12,87 @@ typedef uint32_t __attribute__((may_alias)) sa_alias_u32;
 #define SA_HAVE_ALIAS_WORD 0
 #endif
 
-static size_t accel_depth;
+static size_t accel_depth;        /* rows per run: half the C buffer */
+static size_t accel_a_half;       /* A units per half */
+static size_t accel_w_half;       /* weight tiles per half */
+static size_t accel_c_half;       /* C rows per half */
+
+/*
+ * Last values written to the run and DMA registers, so that unchanged ones
+ * are not written again: every MMIO access costs CPU cycles.
+ */
+enum {
+    R_ROWS, R_K, R_A_BASE, R_A_RSTRIDE, R_W_BASE, R_C_BASE, R_IRQ_EN,
+    R_DMA_EXT, R_DMA_LOC, R_DMA_BYTES, R_DMA_ROWS, R_DMA_EXT_STRIDE, R_DMA_LOC_STRIDE,
+    R_COUNT
+};
+
+static const uint32_t reg_off[R_COUNT] = {
+    SA_REG_ROWS, SA_REG_K, SA_REG_A_BASE, SA_REG_A_RSTRIDE, SA_REG_W_BASE, SA_REG_C_BASE,
+    SA_REG_IRQ_EN, SA_REG_DMA_EXT, SA_REG_DMA_LOC, SA_REG_DMA_BYTES, SA_REG_DMA_ROWS,
+    SA_REG_DMA_EXT_STRIDE, SA_REG_DMA_LOC_STRIDE,
+};
+
+static uint32_t reg_cache[R_COUNT];
+
+static void set_reg(int r, uint32_t v)
+{
+    if (reg_cache[r] != v) {
+        SA_WR(reg_off[r], v);
+        reg_cache[r] = v;
+    }
+}
+
+/*
+ * Wait until a STATUS done bit is set. On Ibex the CPU watches the
+ * accelerator's interrupt line in the mip CSR (fast interrupt 0) instead of
+ * polling STATUS, so it stays off the bus while the DMA engine uses it.
+ * mip shows the line whether or not the interrupt is enabled; the driver
+ * leaves it disabled in mie, so no trap is ever taken. IRQ_EN selects
+ * which done bit drives the line.
+ */
+static void wait_status(uint32_t done_bit, uint32_t irq_bit)
+{
+#if defined(__riscv) && !defined(SA_ACCEL_MMIO_HOOKS)
+    uint32_t mip;
+
+    set_reg(R_IRQ_EN, irq_bit);
+    do {
+        __asm__ volatile("csrr %0, mip" : "=r"(mip));
+    } while (!(mip & (1u << 16)));
+    (void)done_bit;
+#else
+    (void)irq_bit;
+    while (!(SA_RD(SA_REG_STATUS) & done_bit))
+        ;
+#endif
+}
 
 int sa_accel_init(void)
 {
-    uint32_t info;
+    uint32_t info, info2;
+    int r;
 
     if (SA_RD(SA_REG_ID) != SA_ID_VALUE)
         return -1;
     info = SA_RD(SA_REG_INFO);
     if ((info & 0xffu) != ACCEL_DIM)
         return -2;
-    accel_depth = (size_t)(info >> 16);
+    info2 = SA_RD(SA_REG_INFO2);
+    accel_c_half = (size_t)(info >> 16) / 2;
+    accel_a_half = (size_t)(info2 & 0xffffu) / 2;
+    accel_w_half = (size_t)(info2 >> 16) / 2;
+    /* A single tile pass uses one A unit and one C row per row. */
+    accel_depth = (accel_c_half < accel_a_half) ? accel_c_half : accel_a_half;
+
+    /* Known register state: the defaults give a single tile pass. */
+    for (r = 0; r < R_COUNT; r++) {
+        reg_cache[r] = 0;
+        SA_WR(reg_off[r], 0);
+    }
+    set_reg(R_K, ACCEL_DIM);
+    set_reg(R_A_RSTRIDE, 1);
+    SA_WR(SA_REG_BUSY_CYC, 0);
     return accel_depth ? 0 : -1;
 }
 
@@ -35,6 +104,16 @@ size_t sa_accel_depth(void)
 uint32_t sa_accel_last_cycles(void)
 {
     return SA_RD(SA_REG_CYCLES);
+}
+
+uint32_t sa_accel_busy_cycles(void)
+{
+    return SA_RD(SA_REG_BUSY_CYC);
+}
+
+void sa_accel_busy_clear(void)
+{
+    SA_WR(SA_REG_BUSY_CYC, 0);
 }
 
 /* Bytes p0..p0+3 of an INT8 row as one little-endian word; bytes at or past n are 0. */
@@ -84,12 +163,57 @@ static void write_a(const int8_t *a, size_t lda, size_t rows, size_t kv)
             SA_WR(SA_A_ADDR(i, wd), pack_word(a + i * lda, 4 * wd, kv));
 }
 
+/* Run layout of a single tile pass from the start of every buffer. */
+static void single_pass_layout(void)
+{
+    set_reg(R_K, ACCEL_DIM);
+    set_reg(R_A_BASE, 0);
+    set_reg(R_A_RSTRIDE, 1);
+    set_reg(R_W_BASE, 0);
+    set_reg(R_C_BASE, 0);
+}
+
+static void start_run(size_t rows, uint32_t flags)
+{
+    set_reg(R_ROWS, (uint32_t)rows);
+    SA_WR(SA_REG_CTRL, SA_CTRL_START | flags);
+}
+
+static void wait_run(void)
+{
+    wait_status(SA_STATUS_DONE, SA_IRQ_RUN);
+}
+
 static void run(size_t rows, uint32_t flags)
 {
-    SA_WR(SA_REG_ROWS, (uint32_t)rows);
-    SA_WR(SA_REG_CTRL, SA_CTRL_START | flags);
-    while (SA_RD(SA_REG_STATUS) & SA_STATUS_BUSY)
-        ;
+    start_run(rows, flags);
+    wait_run();
+}
+
+static int dma(uint32_t ext, size_t ext_stride, uint32_t loc, size_t loc_stride,
+               size_t bytes, size_t rows, uint32_t flags)
+{
+    set_reg(R_DMA_EXT, ext);
+    set_reg(R_DMA_EXT_STRIDE, (uint32_t)ext_stride);
+    set_reg(R_DMA_LOC, loc);
+    set_reg(R_DMA_LOC_STRIDE, (uint32_t)loc_stride);
+    set_reg(R_DMA_BYTES, (uint32_t)bytes);
+    set_reg(R_DMA_ROWS, (uint32_t)rows);
+    SA_WR(SA_REG_DMA_CTRL, SA_DMA_START | flags);
+    wait_status(SA_STATUS_DMA_DONE, SA_IRQ_DMA);
+    return (SA_RD(SA_REG_STATUS) & SA_STATUS_DMA_ERR) ? -1 : 0;
+}
+
+int sa_dma_to_accel(uint32_t loc, size_t loc_stride, const void *src, size_t src_stride,
+                    size_t bytes, size_t rows)
+{
+    return dma(SA_EXT_ADDR(src), src_stride, loc, loc_stride, bytes, rows, 0);
+}
+
+int sa_dma_from_accel(void *dst, size_t dst_stride, uint32_t loc, size_t loc_stride,
+                      size_t bytes, size_t rows)
+{
+    return dma(SA_EXT_ADDR(dst), dst_stride, loc, loc_stride, bytes, rows, SA_DMA_TO_MEM);
 }
 
 void gemm_tile_accel(const int8_t w[ACCEL_DIM][ACCEL_DIM],
@@ -99,6 +223,7 @@ void gemm_tile_accel(const int8_t w[ACCEL_DIM][ACCEL_DIM],
 {
     size_t r0, rows, i, j;
 
+    single_pass_layout();
     write_w(&w[0][0], ACCEL_DIM, ACCEL_DIM, ACCEL_DIM);
 
     for (r0 = 0; r0 < m; r0 += rows) {
@@ -131,6 +256,7 @@ void gemm_i8_accel(size_t m, size_t n, size_t k,
     size_t n0, r0, k0, nv, kv, rows, i, j;
     int first, last;
 
+    single_pass_layout();
     if (rq != NULL) {
         SA_WR(SA_REG_RQ_MULT, (uint32_t)rq->multiplier);
         SA_WR(SA_REG_RQ_SHIFT, rq->shift);
@@ -184,9 +310,8 @@ void gemm_i8_accel(size_t m, size_t n, size_t k,
             if (rq != NULL && q != NULL) {
                 for (i = 0; i < rows; i++) {
                     int8_t *dst = q + (r0 + i) * ldq + n0;
-                    /* With RQ the INT8 results overwrite the A rows. */
                     for (j = 0; j < nv; j += 4) {
-                        uint32_t word = SA_RD(SA_A_ADDR(i, j / 4));
+                        uint32_t word = SA_RD(SA_Q_ADDR(i, j / 4));
                         size_t t;
                         for (t = 0; t < 4 && j + t < nv; t++)
                             dst[j + t] = (int8_t)(uint8_t)(word >> (8u * (unsigned)t));
@@ -195,4 +320,188 @@ void gemm_i8_accel(size_t m, size_t n, size_t k,
             }
         }
     }
+}
+
+/*
+ * gemm_i8_accel_dma: the GEMM as a sequence of runs, one per block of
+ * up to `rows` rows of A (a chunk) and ACCEL_DIM output columns (a column
+ * block), each run doing the whole K reduction. Run j uses half j % 2 of
+ * the W and C/Q buffers and its chunk's half of A. While run j computes,
+ * the CPU has the DMA engine drain run j - 1's results and load run j + 1's
+ * weights (and bias, and its A chunk when the chunk changes) into the
+ * other halves.
+ */
+typedef struct {
+    size_t m, n, k, kt, rows, nb;
+    const int8_t *a;
+    size_t lda;
+    const int8_t *b;
+    size_t ldb;
+    const int32_t *bias;
+    int32_t *c;
+    size_t ldc;
+    const requant_params *rq;
+    int8_t *q;
+    size_t ldq;
+    int q_dma;
+} dma_gemm;
+
+#define SA_ROW_BYTES (SA_A_STRIDE * 4u)
+
+static size_t run_r0(const dma_gemm *g, size_t j)
+{
+    return (j / g->nb) * g->rows;
+}
+
+static size_t run_rows(const dma_gemm *g, size_t j)
+{
+    size_t r0 = run_r0(g, j);
+    return (g->m - r0 < g->rows) ? g->m - r0 : g->rows;
+}
+
+static size_t run_n0(const dma_gemm *g, size_t j)
+{
+    return (j % g->nb) * ACCEL_DIM;
+}
+
+static size_t run_nv(const dma_gemm *g, size_t j)
+{
+    size_t n0 = run_n0(g, j);
+    return (g->n - n0 < ACCEL_DIM) ? g->n - n0 : ACCEL_DIM;
+}
+
+/* First A unit, weight tile and C row of run j. */
+static uint32_t run_a_base(const dma_gemm *g, size_t j)
+{
+    return (uint32_t)(((j / g->nb) & 1u) * accel_a_half);
+}
+
+static uint32_t run_w_base(size_t j)
+{
+    return (uint32_t)((j & 1u) * accel_w_half);
+}
+
+static uint32_t run_c_base(size_t j)
+{
+    return (uint32_t)((j & 1u) * accel_c_half);
+}
+
+/* Load the operands of run j into its halves. */
+static void dma_prepare(const dma_gemm *g, size_t j)
+{
+    size_t r0 = run_r0(g, j), rows = run_rows(g, j), n0 = run_n0(g, j), nv = run_nv(g, j);
+    uint32_t c_base = run_c_base(j);
+
+    if (g->k != 0) {
+        /* A rows, whole K, once per chunk: unit (row * kt + pass). */
+        if (j % g->nb == 0)
+            sa_dma_to_accel(SA_A_ADDR(run_a_base(g, j), 0), g->kt * SA_ROW_BYTES,
+                            g->a + r0 * g->lda, g->lda, g->k, rows);
+        /* Weights: row k of B's column block is W row k from the tile base. */
+        sa_dma_to_accel(SA_W_ADDR(run_w_base(j) * ACCEL_DIM, 0), SA_ROW_BYTES,
+                        g->b + n0, g->ldb, nv, g->k);
+    }
+    if (g->bias != NULL)
+        sa_dma_to_accel(SA_C_ADDR(c_base, 0), SA_C_STRIDE * 4u, g->bias + n0, 0,
+                        nv * sizeof(int32_t), rows);
+}
+
+static void dma_start_run(const dma_gemm *g, size_t j)
+{
+    uint32_t flags = 0;
+
+    set_reg(R_A_BASE, run_a_base(g, j));
+    set_reg(R_W_BASE, run_w_base(j));
+    set_reg(R_C_BASE, run_c_base(j));
+    if (g->bias == NULL)
+        flags |= SA_CTRL_ACC_ZERO;
+    if (g->rq != NULL)
+        flags |= SA_CTRL_RQ;
+    start_run(run_rows(g, j), flags);
+}
+
+/* Copy the results of run j out of its halves. */
+static void dma_finish(const dma_gemm *g, size_t j)
+{
+    size_t r0 = run_r0(g, j), rows = run_rows(g, j), n0 = run_n0(g, j), nv = run_nv(g, j);
+    uint32_t c_base = run_c_base(j);
+    size_t i, t;
+
+    if (g->c != NULL)
+        sa_dma_from_accel(g->c + r0 * g->ldc + n0, g->ldc * sizeof(int32_t),
+                          SA_C_ADDR(c_base, 0), SA_C_STRIDE * 4u, nv * sizeof(int32_t), rows);
+    if (g->rq != NULL && g->q != NULL) {
+        int8_t *dst = g->q + r0 * g->ldq + n0;
+        if (g->q_dma) {
+            sa_dma_from_accel(dst, g->ldq, SA_Q_ADDR(c_base, 0), SA_ROW_BYTES, nv, rows);
+        } else {
+            for (i = 0; i < rows; i++, dst += g->ldq)
+                for (t = 0; t < nv; t++) {
+                    uint32_t word = SA_RD(SA_Q_ADDR(c_base + i, t / 4));
+                    dst[t] = (int8_t)(uint8_t)(word >> (8u * (unsigned)(t % 4)));
+                }
+        }
+    }
+}
+
+void gemm_i8_accel_dma(size_t m, size_t n, size_t k,
+                       const int8_t *a, size_t lda,
+                       const int8_t *b, size_t ldb,
+                       const int32_t *bias,
+                       int32_t *c, size_t ldc,
+                       const requant_params *rq, int8_t *q, size_t ldq)
+{
+    dma_gemm g;
+    size_t j, runs;
+
+    g.kt = (k + ACCEL_DIM - 1) / ACCEL_DIM;
+    if (g.kt == 0)
+        g.kt = 1;
+    g.rows = accel_a_half / g.kt;
+    if (g.rows > accel_c_half)
+        g.rows = accel_c_half;
+    if (ACCEL_DIM % 4 != 0 || g.kt > accel_w_half || g.rows == 0) {
+        gemm_i8_accel(m, n, k, a, lda, b, ldb, bias, c, ldc, rq, q, ldq);
+        return;
+    }
+    if (m == 0 || n == 0)
+        return;
+
+    g.m = m;
+    g.n = n;
+    g.k = k;
+    g.nb = (n + ACCEL_DIM - 1) / ACCEL_DIM;
+    g.a = a;
+    g.lda = lda;
+    g.b = b;
+    g.ldb = ldb;
+    g.bias = bias;
+    g.c = c;
+    g.ldc = ldc;
+    g.rq = rq;
+    g.q = q;
+    g.ldq = ldq;
+    /* Q rows go out by DMA if every row starts on a word boundary. */
+    g.q_dma = q != NULL && ((SA_EXT_ADDR(q) | (uint32_t)ldq) & 3u) == 0;
+
+    if (rq != NULL) {
+        SA_WR(SA_REG_RQ_MULT, (uint32_t)rq->multiplier);
+        SA_WR(SA_REG_RQ_SHIFT, rq->shift);
+        SA_WR(SA_REG_RQ_ZP, (uint32_t)rq->zero_point);
+        SA_WR(SA_REG_RQ_RELU, rq->relu ? 1u : 0u);
+    }
+    set_reg(R_K, (uint32_t)k);
+    set_reg(R_A_RSTRIDE, (uint32_t)g.kt);
+
+    runs = ((m + g.rows - 1) / g.rows) * g.nb;
+    dma_prepare(&g, 0);
+    for (j = 0; j < runs; j++) {
+        dma_start_run(&g, j);
+        if (j > 0)
+            dma_finish(&g, j - 1);
+        if (j + 1 < runs)
+            dma_prepare(&g, j + 1);
+        wait_run();
+    }
+    dma_finish(&g, runs - 1);
 }

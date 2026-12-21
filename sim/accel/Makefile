@@ -24,9 +24,9 @@ endif
 ROOT     := ../..
 SW_DIR   := $(ROOT)/sw
 
-RTL_SRCS := $(ROOT)/rtl/common/sdp_ram.sv \
+RTL_SRCS := $(ROOT)/rtl/common/sdp_ram.sv $(ROOT)/rtl/common/pp_ram.sv \
             $(addprefix $(ROOT)/rtl/accel/,sa_pe.sv sa_delay.sv sa_array.sv sa_core.sv sa_requant.sv) \
-            $(ROOT)/rtl/soc/sa_accel.sv
+            $(ROOT)/rtl/soc/sa_dma.sv $(ROOT)/rtl/soc/sa_accel.sv
 SW_SRCS  := $(SW_DIR)/lib/src/gemm.c $(SW_DIR)/lib/src/conv.c $(SW_DIR)/lib/src/requant.c \
             $(SW_DIR)/driver/src/sa_accel.c
 SW_INC   := -I$(abspath $(SW_DIR)/lib/include) -I$(abspath $(SW_DIR)/driver/include)

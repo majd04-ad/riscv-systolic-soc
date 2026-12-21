@@ -3,14 +3,22 @@
 print speedup tables.
 
     compare.py <bench_cpu host bench.log> <bench_accel Ibex bench.log>
-               [<bench_cpu Ibex bench.log>]
+               [<bench_cpu Ibex bench.log>] [--prev <earlier bench_accel log>]
 
 The Ibex run must report PASSED. Every GEMM and convolution output (CPU
 and accelerator) must hash to the bench_cpu host value for the same case:
-gemm plain/tile/accel against gemm plain, conv im2col against im2col,
-conv gemm/tile/accel against conv gemm. The rq outputs are INT8 and have no
-host counterpart; the program checks them on target against
-requant_i32_to_i8 of the CPU result. Exits non-zero on any mismatch.
+gemm plain/tile/accel/dma against gemm plain, conv im2col against im2col,
+conv gemm/tile/accel/dma against conv gemm. The rq and dmarq outputs are
+INT8 and have no host counterpart; the program checks them on target
+against requant_i32_to_i8 of the CPU result. Exits non-zero on any
+mismatch.
+
+Tables: the CPU-copy driver (gemm_i8_accel) and the DMA driver
+(gemm_i8_accel_dma), with speedups, cycles per MAC, the share of the time
+the array was running (busy) and the MAC utilization (MACs / (N^2 *
+cycles)). With --prev (for example docs/benchmarks/accel_mmio_small.txt,
+the first MMIO version), its gemm_i8_accel cycles are shown and the DMA
+version's speedup over them.
 
 With the optional third log (a bench_cpu run on Ibex, for example
 docs/benchmarks/cpu_baseline_small.txt), the CPU columns and speedups use
@@ -22,23 +30,29 @@ import re
 import sys
 
 LINE = re.compile(r"BENCH (\S+) (\S+) (\S+) cycles=(\d+) instret=(\d+) "
-                  r"macs=(\d+) hash=([0-9a-f]{8})")
+                  r"macs=(\d+) hash=([0-9a-f]{8})(?: busy=(\d+))?")
+DIM = re.compile(r"bench_accel ACCEL_DIM=(\d+)")
 
 # Accelerator log phase -> host reference phase.
 REF_PHASE = {
     ("gemm", "plain"): "plain",
     ("gemm", "tile"): "plain",
     ("gemm", "accel"): "plain",
+    ("gemm", "dma"): "plain",
     ("conv", "im2col"): "im2col",
     ("conv", "gemm"): "gemm",
     ("conv", "tile"): "gemm",
     ("conv", "accel"): "gemm",
+    ("conv", "dma"): "gemm",
 }
+
+# Phases checked on target only (INT8 outputs).
+TARGET_ONLY = ("rq", "dmarq")
 
 # Phases the accelerator log must have for every host case.
 PHASES = {
-    "gemm": ("plain", "tile", "accel", "rq"),
-    "conv": ("im2col", "gemm", "tile", "accel", "rq"),
+    "gemm": ("plain", "tile", "accel", "rq", "dma", "dmarq"),
+    "conv": ("im2col", "gemm", "tile", "accel", "rq", "dma", "dmarq"),
 }
 
 
@@ -55,51 +69,86 @@ def parse(path):
                     "instret": int(m.group(5)),
                     "macs": int(m.group(6)),
                     "hash": m.group(7),
+                    "busy": int(m.group(8)) if m.group(8) else None,
                 }
             elif line.startswith("PASSED"):
                 passed = True
+            d = DIM.match(line)
+            if d:
+                rows["dim"] = int(d.group(1))
     return rows, passed
 
 
-def gemm_table(rows, cpu):
-    out = ["| GEMM (M x N x K) | MACs | CPU cycles | tile kernel cycles | "
-           "speedup | gemm_i8_accel cycles | speedup | cycles/MAC | "
-           "with HW requant | speedup |",
-           "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+def busy(r):
+    return "" if r["busy"] is None else f"{100 * r['busy'] / r['cycles']:.0f}%"
+
+
+def util(r, dim):
+    return f"{100 * r['macs'] / (dim * dim * r['cycles']):.0f}%"
+
+
+def gemm_table(rows, cpu, prev):
+    dim = rows.get("dim", 4)
+    head = ["GEMM (M x N x K)", "MACs", "CPU cycles", "tile kernel", "speedup",
+            "gemm_i8_accel", "speedup", "busy", "gemm_i8_accel_dma", "speedup",
+            "cycles/MAC", "busy", "MAC util.", "DMA + HW requant", "speedup"]
+    if prev:
+        head[10:10] = ["vs first MMIO version"]
+    out = ["| " + " | ".join(head) + " |",
+           "| --- |" + " ---: |" * (len(head) - 1)]
     names = [k[1] for k in rows if k[0] == "gemm" and k[2] == "plain"]
     for name in names:
-        t, a, q = (rows[("gemm", name, ph)] for ph in ("tile", "accel", "rq"))
+        t, a, d, dq = (rows[("gemm", name, ph)] for ph in ("tile", "accel", "dma", "dmarq"))
         p = cpu[("gemm", name, "plain")]
-        out.append(f"| {name.replace('x', ' x ')} | {p['macs']:,} | "
-                   f"{p['cycles']:,} | {t['cycles']:,} | "
-                   f"{p['cycles'] / t['cycles']:.1f}x | {a['cycles']:,} | "
-                   f"{p['cycles'] / a['cycles']:.1f}x | "
-                   f"{a['cycles'] / a['macs']:.2f} | {q['cycles']:,} | "
-                   f"{p['cycles'] / q['cycles']:.1f}x |")
+        cells = [name.replace("x", " x "), f"{p['macs']:,}", f"{p['cycles']:,}",
+                 f"{t['cycles']:,}", f"{p['cycles'] / t['cycles']:.1f}x",
+                 f"{a['cycles']:,}", f"{p['cycles'] / a['cycles']:.1f}x", busy(a),
+                 f"{d['cycles']:,}", f"{p['cycles'] / d['cycles']:.1f}x",
+                 f"{d['cycles'] / d['macs']:.3f}", busy(d), util(d, dim),
+                 f"{dq['cycles']:,}", f"{p['cycles'] / dq['cycles']:.1f}x"]
+        if prev:
+            old = prev[("gemm", name, "accel")]
+            cells[10:10] = [f"{old['cycles'] / d['cycles']:.1f}x"]
+        out.append("| " + " | ".join(cells) + " |")
     return "\n".join(out)
 
 
-def conv_table(rows, cpu):
-    out = ["| Layer | MACs | im2col | CPU GEMM | CPU total | "
-           "conv2d_im2col + tile kernel | speedup | im2col + gemm_i8_accel | "
-           "speedup | im2col share |",
-           "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+def conv_table(rows, cpu, prev):
+    dim = rows.get("dim", 4)
+    head = ["Layer", "MACs", "im2col", "CPU GEMM", "CPU total",
+            "im2col + gemm_i8_accel", "speedup", "gemm_i8_accel_dma", "busy",
+            "MAC util.", "im2col + gemm_i8_accel_dma", "speedup", "im2col share"]
+    if prev:
+        head[8:8] = ["vs first MMIO version"]
+    out = ["| " + " | ".join(head) + " |",
+           "| --- |" + " ---: |" * (len(head) - 1)]
     names = [k[1] for k in rows if k[0] == "conv" and k[2] == "gemm"]
     for name in names:
-        c, t, a = (rows[("conv", name, ph)] for ph in ("im2col", "tile", "accel"))
+        c, a, d = (rows[("conv", name, ph)] for ph in ("im2col", "accel", "dma"))
         g = cpu[("conv", name, "gemm")]
         cpu_total = cpu[("conv", name, "im2col")]["cycles"] + g["cycles"]
         acc = c["cycles"] + a["cycles"]
-        out.append(f"| {name} | {g['macs']:,} | {c['cycles']:,} | "
-                   f"{g['cycles']:,} | {cpu_total:,} | {t['cycles']:,} | "
-                   f"{cpu_total / t['cycles']:.1f}x | {acc:,} | "
-                   f"{cpu_total / acc:.1f}x | "
-                   f"{100 * c['cycles'] / acc:.0f}% |")
+        dma = c["cycles"] + d["cycles"]
+        cells = [name, f"{g['macs']:,}", f"{c['cycles']:,}", f"{g['cycles']:,}",
+                 f"{cpu_total:,}", f"{acc:,}", f"{cpu_total / acc:.1f}x",
+                 f"{d['cycles']:,}", busy(d), util(d, dim), f"{dma:,}",
+                 f"{cpu_total / dma:.1f}x", f"{100 * c['cycles'] / dma:.0f}%"]
+        if prev:
+            old = prev[("conv", name, "accel")]
+            cells[8:8] = [f"{old['cycles'] / d['cycles']:.1f}x"]
+        out.append("| " + " | ".join(cells) + " |")
     return "\n".join(out)
 
 
 def main():
     args = sys.argv[1:]
+    prev = None
+    if "--prev" in args:
+        i = args.index("--prev")
+        if i + 1 >= len(args):
+            sys.exit(__doc__)
+        prev, _ = parse(args[i + 1])
+        del args[i:i + 2]
     if len(args) not in (2, 3):
         sys.exit(__doc__)
     host, host_passed = parse(args[0])
@@ -118,8 +167,9 @@ def main():
     if not passed:
         errors.append("Ibex run did not report PASSED")
     checked = 0
-    for (kind, name, phase), got in sorted(ibex.items()):
-        if phase == "rq":
+    for key, got in sorted((k, v) for k, v in ibex.items() if k != "dim"):
+        kind, name, phase = key
+        if phase in TARGET_ONLY:
             continue
         ref_phase = REF_PHASE.get((kind, phase))
         ref = host.get((kind, name, ref_phase)) if ref_phase else None
@@ -130,14 +180,14 @@ def main():
                           f"ibex {got['hash']} host {ref['hash']}")
         else:
             checked += 1
-    for kind, name in sorted({(k, n) for k, n, _ in host}):
+    for kind, name in sorted({(k[0], k[1]) for k in host if k != "dim"}):
         for phase in PHASES[kind]:
             if (kind, name, phase) not in ibex:
                 errors.append(f"missing on Ibex: {kind} {name} {phase}")
 
-    print(gemm_table(ibex, cpu))
+    print(gemm_table(ibex, cpu, prev))
     print()
-    print(conv_table(ibex, cpu))
+    print(conv_table(ibex, cpu, prev))
     print()
     if errors:
         print("\n".join(errors))

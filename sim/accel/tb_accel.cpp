@@ -4,15 +4,24 @@
 // SA_ACCEL_MMIO_HOOKS: its register and buffer accesses arrive here as
 // sa_mmio_read / sa_mmio_write and are run as bus transactions on the
 // model, with the same timing as the Ibex Simple System bus (request in
-// one cycle, response in the next, back to back).
+// one cycle, response in the next, back to back). The DMA engine's bus
+// host port is served from a model of system memory (an arena at
+// 0x0010_0000, the SRAM address), granted only in cycles the CPU leaves
+// the bus free, as with bus.sv's priority, and optionally refused at
+// random on top. Test data the DMA engine must reach lives in the arena.
 //
 // Checks, against the C reference library in sw/lib:
 //   * register map: ID, INFO, read-back, ROWS clamping, byte enables,
-//     error responses for unmapped addresses and for access while busy
+//     error responses for unmapped addresses, for the buffer halves a run
+//     owns and for registers of a busy run or DMA transfer
+//   * multi-pass runs: K not a multiple of N with garbage padding, bases,
+//     row strides, range check (ERR)
+//   * DMA transfers both ways at every byte alignment, stride 0, errors,
+//     CPU accesses to the buffers during a transfer
 //   * gemm_i8_i32_tiled and conv2d_im2col_i8_i32 with gemm_tile_accel
 //     against gemm_i8_i32 and conv2d_direct_i8_i32
-//   * gemm_i8_accel (C kept on chip, bias, hardware requantization)
-//     against gemm_i8_i32 + bias + requant_i32_to_i8
+//   * gemm_i8_accel and gemm_i8_accel_dma (bias, hardware requantization,
+//     unaligned rows) against gemm_i8_i32 + bias + requant_i32_to_i8
 //
 //   ./Vsa_accel [seed]
 
@@ -45,10 +54,18 @@ constexpr uint64_t kTimeout = 1000000;
 
 std::unique_ptr<VerilatedContext> ctx;
 std::unique_ptr<Vsa_accel> top;
-uint64_t cycle, bus_accesses;
+uint64_t cycle, bus_accesses, dma_words;
 unsigned checks, failures;
 bool expect_errors;  // a test is provoking error responses on purpose
-size_t depth;
+size_t depth;        // rows per run (driver), half of hw_depth
+size_t hw_depth, a_depth, w_tiles;
+
+// System memory seen by the DMA engine.
+constexpr uint32_t kMemBase = 0x100000;
+constexpr size_t kMemSize = 4 << 20;
+std::vector<uint8_t> mem(kMemSize);
+size_t mem_top;
+int gnt_stall_pct;  // chance that the bus refuses the DMA engine a cycle
 
 #ifdef TRACE
 std::unique_ptr<VerilatedFstC> trace;
@@ -91,8 +108,74 @@ void check_buf(const char* what, const T* got, const T* want, size_t count) {
     checks++;
 }
 
-void tick() {
+// Arena allocation, 8-byte aligned; mem_reset() frees everything.
+template <typename T>
+T* mem_alloc(size_t count) {
+    size_t bytes = (count * sizeof(T) + 7) & ~size_t{7};
+    if (mem_top + bytes > kMemSize) {
+        std::printf("FAIL test memory exhausted\n");
+        std::exit(1);
+    }
+    T* p = reinterpret_cast<T*>(&mem[mem_top]);
+    mem_top += bytes;
+    return p;
+}
+
+void mem_reset() { mem_top = 0; }
+
+uint32_t mem_addr(const void* p) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    if (b < mem.data() || b > mem.data() + kMemSize) {
+        std::printf("FAIL pointer outside the DMA memory model\n");
+        std::exit(1);
+    }
+    return kMemBase + static_cast<uint32_t>(b - mem.data());
+}
+
+// The DMA engine's bus host port: granted when the CPU is not on the bus,
+// answered in the next cycle like an SRAM. Addresses outside the memory
+// model answer with an error.
+void host_port_before_edge(bool& pending, bool& we, uint32_t& addr, uint32_t& be,
+                           uint32_t& wdata) {
+    bool gnt = top->host_req_o && !top->req_i &&
+               !(gnt_stall_pct > 0 && static_cast<int>(rnd() % 100) < gnt_stall_pct);
+    top->host_gnt_i = gnt;
     top->eval();
+    pending = gnt;
+    we = top->host_we_o;
+    addr = top->host_addr_o;
+    be = top->host_be_o;
+    wdata = top->host_wdata_o;
+}
+
+void host_port_after_edge(bool pending, bool we, uint32_t addr, uint32_t be, uint32_t wdata) {
+    top->host_rvalid_i = pending;
+    top->host_err_i = 0;
+    top->host_rdata_i = 0;
+    if (!pending)
+        return;
+    dma_words++;
+    uint32_t off = (addr & ~3u) - kMemBase;
+    if (addr < kMemBase || off + 4 > kMemSize) {
+        top->host_err_i = 1;
+        return;
+    }
+    if (we) {
+        for (int b = 0; b < 4; b++)
+            if (be & (1u << b))
+                mem[off + b] = static_cast<uint8_t>(wdata >> (8 * b));
+    } else {
+        top->host_rdata_i = static_cast<uint32_t>(mem[off]) | mem[off + 1] << 8 |
+                            mem[off + 2] << 16 | static_cast<uint32_t>(mem[off + 3]) << 24;
+    }
+}
+
+void tick() {
+    bool pending, we;
+    uint32_t addr, be, wdata;
+
+    top->eval();
+    host_port_before_edge(pending, we, addr, be, wdata);
 #ifdef TRACE
     trace->dump(cycle * 10 + 4);
 #endif
@@ -102,12 +185,16 @@ void tick() {
     trace->dump(cycle * 10 + 5);
 #endif
     top->clk_i = 0;
+    host_port_after_edge(pending, we, addr, be, wdata);
     top->eval();
     cycle++;
 }
 
 void reset() {
     top->req_i = 0;
+    top->host_gnt_i = 0;
+    top->host_rvalid_i = 0;
+    top->host_err_i = 0;
     top->clk_i = 0;
     top->rst_ni = 0;
     top->eval();
@@ -117,7 +204,9 @@ void reset() {
     top->eval();
 }
 
-// One bus transaction: request in this cycle, response after the edge.
+// One bus transaction: request in this cycle, response after the edge,
+// then a cycle with the bus free (Ibex takes at least two cycles per load
+// or store, which leaves the DMA engine every other cycle while it polls).
 bool bus(uint32_t addr, bool we, uint32_t be, uint32_t wdata, uint32_t* rdata) {
     top->req_i = 1;
     top->addr_i = SA_ACCEL_BASE + addr;
@@ -137,6 +226,7 @@ bool bus(uint32_t addr, bool we, uint32_t be, uint32_t wdata, uint32_t* rdata) {
     bool err = top->err_o;
     if (err && !expect_errors)
         CHECK(!err, "unexpected bus error, addr 0x%04x we %d", addr, we);
+    tick();
     return err;
 }
 
@@ -151,6 +241,8 @@ extern "C" uint32_t sa_mmio_read(uint32_t off) {
 extern "C" void sa_mmio_write(uint32_t off, uint32_t value) {
     bus(off, true, 0xf, value, nullptr);
 }
+
+extern "C" uint32_t sa_mmio_ext_addr(const void* p) { return mem_addr(p); }
 
 namespace {
 
@@ -169,8 +261,35 @@ void test_regs() {
     CHECK(sa_mmio_read(SA_REG_ID) == SA_ID_VALUE, "ID");
     v = sa_mmio_read(SA_REG_INFO);
     CHECK((v & 0xff) == static_cast<uint32_t>(N), "INFO.N = %u", v & 0xff);
-    CHECK((v >> 16) == depth, "INFO.DEPTH = %u", v >> 16);
+    CHECK((v >> 16) == hw_depth, "INFO.DEPTH = %u", v >> 16);
+    CHECK(depth == std::min(hw_depth, a_depth) / 2, "driver depth %zu", depth);
     CHECK(sa_mmio_read(SA_REG_STATUS) == 0, "STATUS after reset");
+    CHECK(sa_mmio_read(SA_REG_K) == static_cast<uint32_t>(N), "K resets to N");
+    CHECK(sa_mmio_read(SA_REG_A_RSTRIDE) == 1, "A_RSTRIDE resets to 1");
+
+    // New registers read back (16-bit fields keep their low half).
+    const uint32_t rw16[] = {SA_REG_K, SA_REG_A_BASE, SA_REG_A_RSTRIDE, SA_REG_W_BASE,
+                             SA_REG_C_BASE, SA_REG_DMA_LOC, SA_REG_DMA_BYTES, SA_REG_DMA_ROWS,
+                             SA_REG_DMA_LOC_STRIDE};
+    for (uint32_t r : rw16) {
+        uint32_t old = sa_mmio_read(r);
+        sa_mmio_write(r, 0xabcd1234);
+        CHECK(sa_mmio_read(r) == 0x1234, "register 0x%03x reads 0x%x", r, sa_mmio_read(r));
+        sa_mmio_write(r, old);
+    }
+    sa_mmio_write(SA_REG_DMA_EXT, 0xdeadbeef);
+    CHECK(sa_mmio_read(SA_REG_DMA_EXT) == 0xdeadbeef, "DMA_EXT");
+    sa_mmio_write(SA_REG_DMA_EXT_STRIDE, 0x12345678);
+    CHECK(sa_mmio_read(SA_REG_DMA_EXT_STRIDE) == 0x12345678, "DMA_EXT_STRIDE");
+    sa_mmio_write(SA_REG_DMA_EXT, 0);
+    sa_mmio_write(SA_REG_DMA_EXT_STRIDE, 0);
+    sa_mmio_write(SA_REG_DMA_CTRL, SA_DMA_TO_MEM);
+    CHECK(sa_mmio_read(SA_REG_DMA_CTRL) == SA_DMA_TO_MEM, "DMA_CTRL.DIR");
+    sa_mmio_write(SA_REG_DMA_CTRL, 0);
+    sa_mmio_write(SA_REG_IRQ_EN, 0xff);
+    CHECK(sa_mmio_read(SA_REG_IRQ_EN) == 3, "IRQ_EN");
+    CHECK(!top->irq_o, "irq with nothing done");
+    sa_mmio_write(SA_REG_IRQ_EN, 0);
 
     sa_mmio_write(SA_REG_RQ_MULT, 0x12345678);
     sa_mmio_write(SA_REG_RQ_SHIFT, 0xffffffff);
@@ -184,23 +303,34 @@ void test_regs() {
     sa_mmio_write(SA_REG_ROWS, 5);
     CHECK(sa_mmio_read(SA_REG_ROWS) == 5, "ROWS");
     sa_mmio_write(SA_REG_ROWS, 0x7fffffff);
-    CHECK(sa_mmio_read(SA_REG_ROWS) == depth, "ROWS clamps to DEPTH");
+    CHECK(sa_mmio_read(SA_REG_ROWS) == hw_depth, "ROWS clamps to DEPTH");
 
     // Mode bits read back, START does not.
     sa_mmio_write(SA_REG_CTRL, SA_CTRL_RQ | SA_CTRL_ACC_ZERO);
     CHECK(sa_mmio_read(SA_REG_CTRL) == (SA_CTRL_RQ | SA_CTRL_ACC_ZERO), "CTRL");
     sa_mmio_write(SA_REG_CTRL, 0);
 
-    // Weight registers and buffers read back, with byte enables.
-    for (int p = 0; p < N; p++)
+    // Weight rows and buffers read back, with byte enables, in both halves.
+    size_t w_rows = w_tiles * N;
+    const size_t w_probe[] = {0, 1, static_cast<size_t>(N) - 1, w_rows / 2 - 1, w_rows / 2,
+                              w_rows - 1};
+    for (size_t r : w_probe)
         for (unsigned b = 0; b < SA_A_WORDS; b++)
-            sa_mmio_write(SA_W_ADDR(p, b), 0x01020304u * static_cast<uint32_t>(p + 1) + b);
-    for (int p = 0; p < N; p++)
+            sa_mmio_write(SA_W_ADDR(r, b), 0x01020304u * static_cast<uint32_t>(r + 1) + b);
+    for (size_t r : w_probe)
         for (unsigned b = 0; b < SA_A_WORDS; b++)
-            CHECK(sa_mmio_read(SA_W_ADDR(p, b)) == 0x01020304u * static_cast<uint32_t>(p + 1) + b,
-                  "W[%d] word %u", p, b);
+            CHECK(sa_mmio_read(SA_W_ADDR(r, b)) == 0x01020304u * static_cast<uint32_t>(r + 1) + b,
+                  "W[%zu] word %u", r, b);
+    for (size_t i : {size_t{0}, hw_depth / 2, hw_depth - 1})
+        for (unsigned b = 0; b < SA_A_WORDS; b++) {
+            sa_mmio_write(SA_Q_ADDR(i, b), 0x51525354u ^ static_cast<uint32_t>(i * 8 + b));
+            CHECK(sa_mmio_read(SA_Q_ADDR(i, b)) == (0x51525354u ^ static_cast<uint32_t>(i * 8 + b)),
+                  "Q[%zu] word %u", i, b);
+        }
+    sa_mmio_write(SA_A_ADDR(a_depth - 1, 0), 0x600df00d);
+    CHECK(sa_mmio_read(SA_A_ADDR(a_depth - 1, 0)) == 0x600df00d, "last A unit");
 
-    size_t last = depth - 1;
+    size_t last = hw_depth - 1;
     sa_mmio_write(SA_A_ADDR(last, 0), 0xa1a2a3a4);
     bus(SA_A_ADDR(last, 0), true, 0x2, 0x0000bb00, nullptr);
     bus(SA_A_ADDR(last, 0), true, 0x8, 0xcc000000, nullptr);
@@ -216,19 +346,50 @@ void test_regs() {
 
     // Unmapped addresses answer with an error.
     expect_errors = true;
-    CHECK(bus(0x0028, false, 0xf, 0, nullptr), "read past the last register");
-    CHECK(bus(0x0028, true, 0xf, 0, nullptr), "write past the last register");
-    CHECK(bus(0x0800, false, 0xf, 0, nullptr), "read in the gap after W");
-    CHECK(bus(SA_W_ADDR(N, 0), false, 0xf, 0, nullptr), "W row N");
-    CHECK(bus(0x2000, false, 0xf, 0, nullptr), "gap before A");
-    if (depth * SA_A_STRIDE * 4 < 0x4000)
-        CHECK(bus(SA_A_ADDR(depth, 0), false, 0xf, 0, nullptr), "A row DEPTH");
-    if (depth * SA_C_STRIDE * 4 < 0x8000)
-        CHECK(bus(SA_C_ADDR(depth, 0), true, 0xf, 0, nullptr), "C row DEPTH");
+    CHECK(bus(0x0048, false, 0xf, 0, nullptr), "read in the register gap");
+    CHECK(bus(0x0048, true, 0xf, 0, nullptr), "write in the register gap");
+    CHECK(bus(0x006C, false, 0xf, 0, nullptr), "read past the last register");
+    CHECK(bus(0x03FC, true, 0xf, 0, nullptr), "write past the last register");
+    if (SA_W_ADDR(w_rows, 0) < SA_Q_OFF)
+        CHECK(bus(SA_W_ADDR(w_rows, 0), false, 0xf, 0, nullptr), "W row W_TILES * N");
+    if (hw_depth * SA_A_STRIDE * 4 < 0x2000)
+        CHECK(bus(SA_Q_ADDR(hw_depth, 0), false, 0xf, 0, nullptr), "Q row DEPTH");
+    if (a_depth * SA_A_STRIDE * 4 < 0x4000)
+        CHECK(bus(SA_A_ADDR(a_depth, 0), false, 0xf, 0, nullptr), "A unit A_DEPTH");
+    if (hw_depth * SA_C_STRIDE * 4 < 0x8000)
+        CHECK(bus(SA_C_ADDR(hw_depth, 0), true, 0xf, 0, nullptr), "C row DEPTH");
+    if (N < SA_C_STRIDE)
+        CHECK(bus(SA_C_ADDR(0, N), false, 0xf, 0, nullptr), "C lane N");
     expect_errors = false;
 }
 
-// While a run is going, writes and buffer reads fail, register reads work,
+// Pack INT8 lanes p0..p0+3 of row into a word (lanes past n are 0).
+uint32_t pack(const int8_t* row, size_t p0, size_t n) {
+    uint32_t word = 0;
+    for (size_t t = 0; t < 4 && p0 + t < n; t++)
+        word |= static_cast<uint32_t>(static_cast<uint8_t>(row[p0 + t])) << (8 * t);
+    return word;
+}
+
+void wait_idle(uint32_t busy_bit, const char* what) {
+    uint64_t start = cycle;
+    while (sa_mmio_read(SA_REG_STATUS) & busy_bit)
+        if (cycle - start > kTimeout) {
+            std::printf("FAIL %s never finished\nFAILED\n", what);
+            std::exit(1);
+        }
+}
+
+void default_layout() {
+    sa_mmio_write(SA_REG_K, N);
+    sa_mmio_write(SA_REG_A_BASE, 0);
+    sa_mmio_write(SA_REG_A_RSTRIDE, 1);
+    sa_mmio_write(SA_REG_W_BASE, 0);
+    sa_mmio_write(SA_REG_C_BASE, 0);
+}
+
+// While a run is going, the halves it owns and the run registers are
+// locked, the other halves, the DMA registers and register reads work,
 // and the run is not disturbed.
 void test_busy() {
     int8_t w[N][N];
@@ -240,42 +401,50 @@ void test_busy() {
     fill(a.data(), a.size());
     gemm_i8_i32(depth, N, N, a.data(), N, &w[0][0], N, want.data(), N);
 
+    default_layout();
     for (int p = 0; p < N; p++)
-        for (unsigned b = 0; b < SA_A_WORDS; b++) {
-            uint32_t word = 0;
-            for (unsigned t = 0; t < 4 && 4 * b + t < N; t++)
-                word |= static_cast<uint32_t>(static_cast<uint8_t>(w[p][4 * b + t])) << (8 * t);
-            sa_mmio_write(SA_W_ADDR(p, b), word);
-        }
+        for (unsigned b = 0; b < SA_A_WORDS; b++)
+            sa_mmio_write(SA_W_ADDR(p, b), pack(w[p], 4 * b, N));
     for (size_t i = 0; i < depth; i++)
-        for (unsigned b = 0; b < SA_A_WORDS; b++) {
-            uint32_t word = 0;
-            for (unsigned t = 0; t < 4 && 4 * b + t < N; t++)
-                word |= static_cast<uint32_t>(static_cast<uint8_t>(a[i * N + 4 * b + t])) << (8 * t);
-            sa_mmio_write(SA_A_ADDR(i, b), word);
-        }
+        for (unsigned b = 0; b < SA_A_WORDS; b++)
+            sa_mmio_write(SA_A_ADDR(i, b), pack(&a[i * N], 4 * b, N));
     sa_mmio_write(SA_REG_ROWS, static_cast<uint32_t>(depth));
+    sa_mmio_write(SA_REG_IRQ_EN, SA_IRQ_RUN);
     sa_mmio_write(SA_REG_CTRL, SA_CTRL_START | SA_CTRL_ACC_ZERO);
 
     v = sa_mmio_read(SA_REG_STATUS);
     CHECK(v == SA_STATUS_BUSY, "STATUS while running: 0x%x", v);
+    CHECK(!top->irq_o, "irq while running");
     expect_errors = true;
     CHECK(bus(SA_A_ADDR(0, 0), false, 0xf, 0, nullptr), "A read while busy");
     CHECK(bus(SA_C_ADDR(0, 0), false, 0xf, 0, nullptr), "C read while busy");
     CHECK(bus(SA_C_ADDR(0, 0), true, 0xf, 0, nullptr), "C write while busy");
     CHECK(bus(SA_W_ADDR(0, 0), true, 0xf, 0, nullptr), "W write while busy");
+    CHECK(bus(SA_Q_ADDR(0, 0), false, 0xf, 0, nullptr), "Q read while busy");
     CHECK(bus(SA_REG_ROWS, true, 0xf, 1, nullptr), "ROWS write while busy");
+    CHECK(bus(SA_REG_K, true, 0xf, 1, nullptr), "K write while busy");
+    CHECK(bus(SA_REG_C_BASE, true, 0xf, 1, nullptr), "C_BASE write while busy");
     CHECK(bus(SA_REG_CTRL, true, 0xf, SA_CTRL_START, nullptr), "START while busy");
     expect_errors = false;
+    // The other halves stay usable.
+    sa_mmio_write(SA_A_ADDR(a_depth / 2, 0), 0x11223344);
+    sa_mmio_write(SA_C_ADDR(hw_depth / 2, 0), 0x55667788);
+    sa_mmio_write(SA_W_ADDR(w_tiles * N / 2, 0), 0x99aabbcc);
+    sa_mmio_write(SA_Q_ADDR(hw_depth / 2, 0), 0x0d0e0f10);
+    sa_mmio_write(SA_REG_DMA_ROWS, 3);
+    CHECK(sa_mmio_read(SA_A_ADDR(a_depth / 2, 0)) == 0x11223344, "A other half while busy");
+    CHECK(sa_mmio_read(SA_C_ADDR(hw_depth / 2, 0)) == 0x55667788, "C other half while busy");
+    CHECK(sa_mmio_read(SA_W_ADDR(w_tiles * N / 2, 0)) == 0x99aabbcc, "W other half while busy");
+    CHECK(sa_mmio_read(SA_Q_ADDR(hw_depth / 2, 0)) == 0x0d0e0f10, "Q other half while busy");
+    CHECK(sa_mmio_read(SA_REG_DMA_ROWS) == 3, "DMA register while busy");
+    sa_mmio_write(SA_REG_DMA_ROWS, 0);
     CHECK(sa_mmio_read(SA_REG_ROWS) == depth, "ROWS unchanged");
 
-    uint64_t start = cycle;
-    while (sa_mmio_read(SA_REG_STATUS) & SA_STATUS_BUSY)
-        if (cycle - start > kTimeout) {
-            std::printf("FAIL run never finished\n");
-            std::exit(1);
-        }
+    wait_idle(SA_STATUS_BUSY, "run");
     CHECK(sa_mmio_read(SA_REG_STATUS) == SA_STATUS_DONE, "STATUS after the run");
+    CHECK(top->irq_o, "no irq after the run");
+    sa_mmio_write(SA_REG_IRQ_EN, 0);
+    CHECK(!top->irq_o, "irq with IRQ_EN clear");
 
     // Weight load (N) + one-cycle buffer read + rows + array latency, and
     // the cycle that writes the last row and returns to idle.
@@ -287,6 +456,351 @@ void test_busy() {
         for (int j = 0; j < N; j++)
             c[i * N + j] = static_cast<int32_t>(sa_mmio_read(SA_C_ADDR(i, j)));
     check_buf("busy test result", c.data(), want.data(), c.size());
+}
+
+// Multi-pass runs, set up by hand: K not a multiple of N (the A lanes past
+// K in the last pass hold garbage, and so do the padding rows of the last
+// weight tile), rows strided in A, operands at bases in either half, with
+// and without ACC_ZERO and RQ. Also the cycle count of back-to-back passes
+// and the range check.
+void run_multipass(size_t rows, size_t k, int half, bool acc_zero, bool rq, size_t rstride_pad) {
+    size_t kt = std::max<size_t>(1, (k + N - 1) / N);
+    size_t rstride = kt + rstride_pad;
+    if (kt > w_tiles / 2 || rows > hw_depth / 2 || (rows - 1) * rstride + kt > a_depth / 2)
+        return;
+    uint32_t a_base = static_cast<uint32_t>(half * a_depth / 2 + rnd_range(0, 1) *
+                                            ((a_depth / 2 - ((rows - 1) * rstride + kt)) / 2));
+    uint32_t w_base = static_cast<uint32_t>(half * w_tiles / 2 + rnd_range(0, 1) *
+                                            ((w_tiles / 2 - kt) / 2));
+    uint32_t c_base = static_cast<uint32_t>(half * hw_depth / 2 + rnd_range(0, 1) *
+                                            ((hw_depth / 2 - rows) / 2));
+    std::vector<int8_t> a(rows * kt * N), wt(kt * N * N);
+    std::vector<int32_t> acc(rows * N), want(rows * N);
+    requant_params rqp = {static_cast<int32_t>(rnd() >> 2), rnd_range(16, 36),
+                          static_cast<int32_t>(rnd_range(0, 30)) - 15, static_cast<int>(rnd() & 1)};
+
+    fill(a.data(), a.size());      // lanes past K included: garbage
+    fill(wt.data(), wt.size());    // rows past K included: garbage
+    for (auto& x : acc)
+        x = static_cast<int32_t>(rnd());
+    for (size_t i = 0; i < rows; i++)
+        for (int j = 0; j < N; j++) {
+            uint32_t sum = acc_zero ? 0u : static_cast<uint32_t>(acc[i * N + j]);
+            for (size_t kk = 0; kk < k; kk++)
+                sum += static_cast<uint32_t>(a[i * kt * N + kk] * wt[kk * N + j]);
+            want[i * N + j] = static_cast<int32_t>(sum);
+        }
+
+    for (size_t r = 0; r < kt * N; r++)
+        for (unsigned b = 0; b < SA_A_WORDS; b++)
+            sa_mmio_write(SA_W_ADDR(w_base * N + r, b), pack(&wt[r * N], 4 * b, N));
+    for (size_t i = 0; i < rows; i++)
+        for (size_t p = 0; p < kt; p++)
+            for (unsigned b = 0; b < SA_A_WORDS; b++)
+                sa_mmio_write(SA_A_ADDR(a_base + i * rstride + p, b),
+                              pack(&a[(i * kt + p) * N], 4 * b, N));
+    for (size_t i = 0; i < rows; i++)
+        for (int j = 0; j < N; j++)
+            sa_mmio_write(SA_C_ADDR(c_base + i, j),
+                          static_cast<uint32_t>(acc_zero ? static_cast<int32_t>(rnd())
+                                                         : acc[i * N + j]));
+    sa_mmio_write(SA_REG_K, static_cast<uint32_t>(k));
+    sa_mmio_write(SA_REG_A_BASE, a_base);
+    sa_mmio_write(SA_REG_A_RSTRIDE, static_cast<uint32_t>(rstride));
+    sa_mmio_write(SA_REG_W_BASE, w_base);
+    sa_mmio_write(SA_REG_C_BASE, c_base);
+    sa_mmio_write(SA_REG_ROWS, static_cast<uint32_t>(rows));
+    sa_mmio_write(SA_REG_RQ_MULT, static_cast<uint32_t>(rqp.multiplier));
+    sa_mmio_write(SA_REG_RQ_SHIFT, rqp.shift);
+    sa_mmio_write(SA_REG_RQ_ZP, static_cast<uint32_t>(rqp.zero_point));
+    sa_mmio_write(SA_REG_RQ_RELU, static_cast<uint32_t>(rqp.relu));
+    sa_mmio_write(SA_REG_CTRL, SA_CTRL_START | (acc_zero ? SA_CTRL_ACC_ZERO : 0u) |
+                                   (rq ? SA_CTRL_RQ : 0u));
+    wait_idle(SA_STATUS_BUSY, "multi-pass run");
+    CHECK(sa_mmio_read(SA_REG_STATUS) == SA_STATUS_DONE, "multi-pass STATUS 0x%x",
+          sa_mmio_read(SA_REG_STATUS));
+
+    // Passes back to back: P (N + R) cycles plus the array latency, once
+    // R is long enough to cover the weight load and the C read-after-write.
+    uint32_t cyc = sa_mmio_read(SA_REG_CYCLES);
+    uint32_t want_cyc = static_cast<uint32_t>(kt * (N + rows) + 2 * N + 1 + (rq ? 2 : 0));
+    if (rows >= static_cast<size_t>(2 * N + 2))
+        CHECK(cyc == want_cyc, "%zu rows x %zu passes: CYCLES %u, want %u", rows, kt, cyc,
+              want_cyc);
+    else
+        CHECK(cyc >= want_cyc, "%zu rows x %zu passes: CYCLES %u < %u", rows, kt, cyc, want_cyc);
+
+    std::vector<int32_t> got(rows * N);
+    for (size_t i = 0; i < rows; i++)
+        for (int j = 0; j < N; j++)
+            got[i * N + j] = static_cast<int32_t>(sa_mmio_read(SA_C_ADDR(c_base + i, j)));
+    char what[96];
+    std::snprintf(what, sizeof what, "multi-pass %zu rows K=%zu half %d", rows, k, half);
+    check_buf(what, got.data(), want.data(), got.size());
+    if (rq) {
+        std::vector<int8_t> q(rows * N), want_q(rows * N);
+        for (size_t i = 0; i < rows * N; i++)
+            want_q[i] = requant_i32_to_i8(want[i], &rqp);
+        for (size_t i = 0; i < rows; i++)
+            for (unsigned b = 0; b < SA_A_WORDS; b++) {
+                uint32_t word = sa_mmio_read(SA_Q_ADDR(c_base + i, b));
+                for (unsigned t = 0; t < 4 && 4 * b + t < N; t++)
+                    q[i * N + 4 * b + t] = static_cast<int8_t>(word >> (8 * t));
+            }
+        check_buf("multi-pass Q", q.data(), want_q.data(), q.size());
+    }
+}
+
+void test_multipass() {
+    run_multipass(depth, 3 * N + 1, 0, true, false, 0);
+    run_multipass(std::min<size_t>(depth, 2 * N + 2), 5 * N, 1, false, true, 1);
+    run_multipass(1, 2 * N, 0, false, false, 0);   // C read-after-write stalls
+    run_multipass(3, N - 1 ? N - 1 : 1, 1, true, true, 2);
+    run_multipass(N + 1, 0, 0, false, false, 0);   // K = 0: acc only
+    for (int t = 0; t < 20; t++)
+        run_multipass(rnd_range(1, static_cast<uint32_t>(std::min<size_t>(depth, 40))),
+                      rnd_range(0, 6 * N), static_cast<int>(rnd() & 1), rnd() & 1, rnd() & 1,
+                      rnd_range(0, 2));
+
+    // Range check: any operand past its buffer or across into the other
+    // half refuses the run.
+    struct Bad {
+        uint32_t rows, k, a_base, rstride, w_base, c_base;
+        const char* what;
+    };
+    uint32_t hd = static_cast<uint32_t>(hw_depth), ad = static_cast<uint32_t>(a_depth),
+             wtl = static_cast<uint32_t>(w_tiles);
+    const Bad bad[] = {
+        {hd / 2 + 1, N, 0, 1, 0, 0, "C rows across the half"},
+        {2, N, 0, 1, 0, hd - 1, "C rows past the end"},
+        {1, N, ad / 2 - 1, 1, 0, 0, "ok"},
+        {2, N, ad / 2 - 1, 1, 0, 0, "A units across the half"},
+        {1, 2 * N, ad - 1, 1, 0, 0, "A units past the end"},
+        {2, N, 0, ad / 2, 0, 0, "A row stride across the half"},
+        {1, 2 * N, 0, 1, wtl / 2 - 1, 0, "W tiles across the half"},
+        {1, 2 * N, 0, 1, wtl - 1, 0, "W tiles past the end"},
+    };
+    for (const Bad& b : bad) {
+        sa_mmio_write(SA_REG_ROWS, b.rows);
+        sa_mmio_write(SA_REG_K, b.k);
+        sa_mmio_write(SA_REG_A_BASE, b.a_base);
+        sa_mmio_write(SA_REG_A_RSTRIDE, b.rstride);
+        sa_mmio_write(SA_REG_W_BASE, b.w_base);
+        sa_mmio_write(SA_REG_C_BASE, b.c_base);
+        sa_mmio_write(SA_REG_CTRL, SA_CTRL_START | SA_CTRL_ACC_ZERO);
+        wait_idle(SA_STATUS_BUSY, "range check");
+        uint32_t st = sa_mmio_read(SA_REG_STATUS);
+        bool ok = b.what[0] == 'o';
+        CHECK(st == (SA_STATUS_DONE | (ok ? 0u : SA_STATUS_ERR)), "%s: STATUS 0x%x", b.what, st);
+    }
+    default_layout();
+}
+
+// ---------------------------------------------------------------------------
+// DMA engine
+// ---------------------------------------------------------------------------
+
+uint32_t dma_status() { return sa_mmio_read(SA_REG_STATUS) & 0x700u; }
+
+void dma_program(uint32_t ext, uint32_t ext_stride, uint32_t loc, uint32_t loc_stride,
+                 uint32_t bytes, uint32_t rows) {
+    sa_mmio_write(SA_REG_DMA_EXT, ext);
+    sa_mmio_write(SA_REG_DMA_EXT_STRIDE, ext_stride);
+    sa_mmio_write(SA_REG_DMA_LOC, loc);
+    sa_mmio_write(SA_REG_DMA_LOC_STRIDE, loc_stride);
+    sa_mmio_write(SA_REG_DMA_BYTES, bytes);
+    sa_mmio_write(SA_REG_DMA_ROWS, rows);
+}
+
+// Reference for a transfer into the accelerator: local word w of row r
+// holds bytes 4w..4w+3 of the source row, the bytes past `bytes` being
+// whatever follows in memory up to the end of the last aligned word read.
+uint32_t dma_ref_word(const uint8_t* row, size_t w, size_t bytes, uint32_t row_addr) {
+    uint32_t word = 0;
+    size_t off = row_addr & 3u, last_word = (off + bytes - 1) / 4;
+    for (size_t t = 0; t < 4; t++) {
+        size_t byte = 4 * w + t;  // index from the row start
+        if ((off + byte) / 4 <= last_word)
+            word |= static_cast<uint32_t>(row[byte]) << (8 * t);
+    }
+    return word;
+}
+
+// Copy a strided block of INT8 rows into A units, at any byte alignment
+// and length, then back out of the C buffer, and compare.
+void run_dma_roundtrip(size_t rows, size_t bytes, size_t src_off, size_t src_stride,
+                       uint32_t unit0, size_t unit_stride) {
+    size_t words = (bytes + 3) / 4;
+    uint8_t* src = mem_alloc<uint8_t>(rows * src_stride + bytes + 16) + src_off;
+    for (size_t i = 0; i < rows * src_stride + bytes + 8; i++)
+        src[i] = static_cast<uint8_t>(rnd());
+
+    int rc = sa_dma_to_accel(SA_A_ADDR(unit0, 0), unit_stride * SA_A_STRIDE * 4, src, src_stride,
+                             bytes, rows);
+    CHECK(rc == 0, "DMA to A failed");
+    for (size_t r = 0; r < rows; r++)
+        for (size_t w = 0; w < words; w++) {
+            uint32_t loc = SA_A_ADDR(unit0, 0) +
+                           static_cast<uint32_t>((r * unit_stride * SA_A_STRIDE + w) * 4);
+            uint32_t got = sa_mmio_read(loc);
+            uint32_t want = dma_ref_word(src + r * src_stride, w, bytes,
+                                         mem_addr(src + r * src_stride));
+            if (got != want) {
+                CHECK(got == want, "DMA in: %zu rows x %zu bytes at +%zu stride %zu: row %zu word "
+                      "%zu = 0x%08x, want 0x%08x", rows, bytes, src_off, src_stride, r, w, got,
+                      want);
+                return;
+            }
+        }
+    checks++;
+}
+
+void test_dma() {
+    mem_reset();
+    gnt_stall_pct = 0;
+
+    // Idle engine: zero rows or bytes finish at once.
+    CHECK(dma_status() == 0, "DMA status after reset 0x%x", dma_status());
+    dma_program(kMemBase, 0, SA_A_OFF, 4, 0, 5);
+    sa_mmio_write(SA_REG_DMA_CTRL, SA_DMA_START);
+    CHECK(dma_status() == SA_STATUS_DMA_DONE, "zero-byte DMA 0x%x", dma_status());
+
+    // Into the accelerator at every alignment, lengths around word edges.
+    for (int stall : {0, 30}) {
+        gnt_stall_pct = stall;
+        for (size_t off = 0; off < 4; off++)
+            for (size_t bytes : {size_t{1}, size_t{3}, size_t{4}, size_t{5}, size_t{27},
+                                 size_t{64}})
+                run_dma_roundtrip(rnd_range(1, 9), bytes, off, bytes + rnd_range(0, 9),
+                                  rnd_range(0, 3), (bytes + 3) / 4 / SA_A_STRIDE + 1 +
+                                                       rnd_range(0, 2));
+        run_dma_roundtrip(37, 27, 1, 27, 5, 7 / SA_A_STRIDE + 1);  // im2col rows, K = 27
+        mem_reset();
+    }
+    gnt_stall_pct = 0;
+
+    // Out of the accelerator: exactly `bytes` per row, stride 0 = the same
+    // row again, then a C block written and read back through memory.
+    {
+        const size_t rows = 6, bytes = 7;
+        uint8_t* dst = mem_alloc<uint8_t>(rows * 12 + 8);
+        for (size_t i = 0; i < rows * 12 + 8; i++)
+            dst[i] = 0xee;
+        for (size_t r = 0; r < rows; r++)
+            for (unsigned b = 0; b < 2; b++)
+                sa_mmio_write(SA_A_ADDR(10, 0) + static_cast<uint32_t>(r * 8 + 4 * b),
+                              0x01010101u * static_cast<uint32_t>(r * 2 + b + 1));
+        int rc = sa_dma_from_accel(dst, 12, SA_A_ADDR(10, 0), 8, bytes, rows);
+        CHECK(rc == 0, "DMA out failed");
+        for (size_t r = 0; r < rows; r++)
+            for (size_t t = 0; t < 12; t++) {
+                uint8_t want = t < bytes ? static_cast<uint8_t>(r * 2 + t / 4 + 1) : 0xee;
+                if (dst[r * 12 + t] != want) {
+                    CHECK(dst[r * 12 + t] == want, "DMA out row %zu byte %zu = 0x%02x, want 0x%02x",
+                          r, t, dst[r * 12 + t], want);
+                    r = rows;
+                    break;
+                }
+            }
+
+        const size_t brows = std::min<size_t>(5, hw_depth / 2);
+        int32_t* bias = mem_alloc<int32_t>(N);
+        int32_t* out = mem_alloc<int32_t>(brows * N);
+        for (int j = 0; j < N; j++)
+            bias[j] = static_cast<int32_t>(rnd());
+        rc = sa_dma_to_accel(SA_C_ADDR(hw_depth / 2, 0), SA_C_STRIDE * 4, bias, 0, N * 4, brows);
+        CHECK(rc == 0, "bias broadcast failed");
+        rc = sa_dma_from_accel(out, N * 4, SA_C_ADDR(hw_depth / 2, 0), SA_C_STRIDE * 4, N * 4,
+                               brows);
+        CHECK(rc == 0, "C out failed");
+        for (size_t r = 0; r < brows; r++)
+            check_buf("bias broadcast", out + r * N, bias, N);
+    }
+
+    // The CPU keeps using the buffers during a transfer: its accesses win
+    // and the transfer still completes correctly.
+    {
+        const size_t rows = 64;
+        uint32_t* src = mem_alloc<uint32_t>(rows);
+        for (size_t i = 0; i < rows; i++)
+            src[i] = rnd();
+        dma_program(mem_addr(src), 4, SA_A_ADDR(0, 0), SA_A_STRIDE * 4, 4, rows);
+        sa_mmio_write(SA_REG_IRQ_EN, SA_IRQ_DMA);
+        sa_mmio_write(SA_REG_DMA_CTRL, SA_DMA_START);
+        CHECK(dma_status() & SA_STATUS_DMA_BUSY, "DMA not busy");
+        expect_errors = true;
+        CHECK(bus(SA_REG_DMA_ROWS, true, 0xf, 1, nullptr), "DMA register write while busy");
+        CHECK(bus(SA_REG_DMA_CTRL, true, 0xf, SA_DMA_START, nullptr), "DMA START while busy");
+        expect_errors = false;
+        for (int t = 0; t < static_cast<int>(std::min<size_t>(10, hw_depth)); t++) {
+            sa_mmio_write(SA_C_ADDR(t, 0), static_cast<uint32_t>(t));
+            CHECK(sa_mmio_read(SA_C_ADDR(t, 0)) == static_cast<uint32_t>(t), "CPU during DMA");
+        }
+        wait_idle(SA_STATUS_DMA_BUSY, "DMA");
+        CHECK(dma_status() == SA_STATUS_DMA_DONE, "DMA status 0x%x", dma_status());
+        CHECK(top->irq_o, "no DMA irq");
+        sa_mmio_write(SA_REG_IRQ_EN, 0);
+        for (size_t i = 0; i < rows; i++)
+            if (sa_mmio_read(SA_A_ADDR(i, 0)) != src[i]) {
+                CHECK(false, "A unit %zu after DMA with CPU traffic", i);
+                break;
+            }
+    }
+
+    // Errors: misaligned local address or stride, misaligned memory side
+    // going out, memory outside the model, unmapped local addresses and a
+    // half owned by a running run.
+    {
+        struct Bad {
+            uint32_t ext, ext_stride, loc, loc_stride, bytes, rows, dir;
+            const char* what;
+        };
+        const Bad bad[] = {
+            {kMemBase, 4, SA_A_OFF + 2, 4, 4, 2, 0, "unaligned DMA_LOC"},
+            {kMemBase, 4, SA_A_OFF, 6, 4, 2, 0, "unaligned DMA_LOC_STRIDE"},
+            {kMemBase + 1, 4, SA_A_OFF, 4, 4, 2, SA_DMA_TO_MEM, "unaligned DMA_EXT going out"},
+            {kMemBase, 2, SA_A_OFF, 4, 4, 2, SA_DMA_TO_MEM, "unaligned stride going out"},
+            {0x10, 4, SA_A_OFF, 4, 4, 2, 0, "memory bus error in"},
+            {0x10, 4, SA_A_OFF, 4, 4, 2, SA_DMA_TO_MEM, "memory bus error out"},
+            {kMemBase, 4, 0x0000, 4, 4, 2, 0, "registers are not a DMA target"},
+            {kMemBase, 4, 0x0048, 4, 4, 2, SA_DMA_TO_MEM, "unmapped local address"},
+        };
+        for (const Bad& b : bad) {
+            dma_program(b.ext, b.ext_stride, b.loc, b.loc_stride, b.bytes, b.rows);
+            sa_mmio_write(SA_REG_DMA_CTRL, SA_DMA_START | b.dir);
+            wait_idle(SA_STATUS_DMA_BUSY, b.what);
+            CHECK(dma_status() == (SA_STATUS_DMA_DONE | SA_STATUS_DMA_ERR), "%s: status 0x%x",
+                  b.what, dma_status());
+        }
+        CHECK(sa_mmio_read(SA_REG_ID) == SA_ID_VALUE, "registers intact after DMA errors");
+
+        // A long run owns half 0; a transfer into it fails, one into half
+        // 1 works while the run goes on.
+        default_layout();
+        sa_mmio_write(SA_REG_ROWS, static_cast<uint32_t>(depth));
+        sa_mmio_write(SA_REG_K, static_cast<uint32_t>(std::min<size_t>(w_tiles / 2, 32) * N));
+        sa_mmio_write(SA_REG_A_RSTRIDE, 0);
+        uint32_t* src = mem_alloc<uint32_t>(8);
+        for (int i = 0; i < 8; i++)
+            src[i] = 0xa5a5a500u + static_cast<uint32_t>(i);
+        sa_mmio_write(SA_REG_CTRL, SA_CTRL_START | SA_CTRL_ACC_ZERO);
+        dma_program(mem_addr(src), 4, SA_C_ADDR(0, 0), SA_C_STRIDE * 4, 4, 8);
+        sa_mmio_write(SA_REG_DMA_CTRL, SA_DMA_START);
+        wait_idle(SA_STATUS_DMA_BUSY, "DMA into a locked half");
+        CHECK(dma_status() == (SA_STATUS_DMA_DONE | SA_STATUS_DMA_ERR),
+              "DMA into the running half: status 0x%x", dma_status());
+        CHECK(sa_mmio_read(SA_REG_STATUS) & SA_STATUS_BUSY, "run too short for the test");
+        const uint32_t crows = static_cast<uint32_t>(std::min<size_t>(8, hw_depth / 2));
+        dma_program(mem_addr(src), 4, SA_C_ADDR(hw_depth / 2, 0), SA_C_STRIDE * 4, 4, crows);
+        sa_mmio_write(SA_REG_DMA_CTRL, SA_DMA_START);
+        wait_idle(SA_STATUS_DMA_BUSY, "DMA beside a run");
+        CHECK(dma_status() == SA_STATUS_DMA_DONE, "DMA beside a run: status 0x%x", dma_status());
+        wait_idle(SA_STATUS_BUSY, "run");
+        for (int i = 0; i < static_cast<int>(crows); i++)
+            CHECK(sa_mmio_read(SA_C_ADDR(hw_depth / 2 + i, 0)) == src[i], "C row %d by DMA", i);
+        default_layout();
+    }
+    mem_reset();
 }
 
 // ---------------------------------------------------------------------------
@@ -320,26 +834,37 @@ void test_conv(const conv2d_params& p, gemm_tile_fn tile) {
     check_buf("conv", out.data(), want.data(), out.size());
 }
 
-void test_gemm_accel(size_t m, size_t n, size_t k, bool use_bias, bool use_rq, bool want_c) {
+typedef void (*gemm_fn)(size_t, size_t, size_t, const int8_t*, size_t, const int8_t*, size_t,
+                        const int32_t*, int32_t*, size_t, const requant_params*, int8_t*, size_t);
+
+void test_gemm_accel(size_t m, size_t n, size_t k, bool use_bias, bool use_rq, bool want_c,
+                     gemm_fn fn = gemm_i8_accel, const char* name = "gemm_i8_accel") {
     size_t lda = k + rnd_range(0, 3), ldb = n + rnd_range(0, 3);
     size_t ldc = n + rnd_range(0, 2), ldq = n + rnd_range(0, 5);
-    std::vector<int8_t> a(m * lda + 1), b(k * ldb + 1);
-    std::vector<int32_t> bias(n), c(m * ldc, 0x77), want(m * ldc, 0x77);
-    std::vector<int8_t> q(m * ldq, 0x33), want_q(m * ldq, 0x33);
+    mem_reset();
+    int8_t* a = mem_alloc<int8_t>(m * lda + 1);
+    int8_t* b = mem_alloc<int8_t>(k * ldb + 1);
+    int32_t* bias = mem_alloc<int32_t>(n);
+    int32_t* c = mem_alloc<int32_t>(m * ldc);
+    int8_t* q = mem_alloc<int8_t>(m * ldq + 4) + (rnd() % 4 == 0 ? 1 : 0);
+    std::vector<int32_t> want(m * ldc, 0x77);
+    std::vector<int8_t> want_q(m * ldq, 0x33);
     requant_params rq;
 
-    fill(a.data(), a.size());
-    fill(b.data(), b.size());
-    for (auto& x : bias)
-        x = static_cast<int32_t>(rnd()) >> rnd_range(8, 31);
+    fill(a, m * lda + 1);
+    fill(b, k * ldb + 1);
+    std::fill(c, c + m * ldc, 0x77);
+    std::fill(q, q + m * ldq, 0x33);
+    for (size_t j = 0; j < n; j++)
+        bias[j] = static_cast<int32_t>(rnd()) >> rnd_range(8, 31);
     rq.multiplier = static_cast<int32_t>(rnd() >> 1);
     rq.shift = rnd_range(20, 40);
     rq.zero_point = static_cast<int32_t>(rnd_range(0, 40)) - 20;
     rq.relu = static_cast<int>(rnd() & 1);
 
     // Odd offsets into the buffers: rows are not word aligned.
-    const int8_t* ap = a.data() + (rnd() & 1);
-    const int8_t* bp = b.data() + (rnd() & 1);
+    const int8_t* ap = a + (rnd() & 1);
+    const int8_t* bp = b + (rnd() & 1);
 
     gemm_i8_i32(m, n, k, ap, lda, bp, ldb, want.data(), ldc);
     for (size_t i = 0; i < m; i++)
@@ -354,10 +879,35 @@ void test_gemm_accel(size_t m, size_t n, size_t k, bool use_bias, bool use_rq, b
     if (!use_rq)
         std::fill(want_q.begin(), want_q.end(), 0x33);
 
-    gemm_i8_accel(m, n, k, ap, lda, bp, ldb, use_bias ? bias.data() : nullptr,
-                  want_c ? c.data() : nullptr, ldc, use_rq ? &rq : nullptr, q.data(), ldq);
-    check_buf("gemm_i8_accel C", c.data(), want.data(), c.size());
-    check_buf("gemm_i8_accel Q", q.data(), want_q.data(), q.size());
+    fn(m, n, k, ap, lda, bp, ldb, use_bias ? bias : nullptr, want_c ? c : nullptr, ldc,
+       use_rq ? &rq : nullptr, q, ldq);
+    char what[96];
+    std::snprintf(what, sizeof what, "%s %zux%zux%zu C", name, m, n, k);
+    check_buf(what, c, want.data(), m * ldc);
+    std::snprintf(what, sizeof what, "%s %zux%zux%zu Q", name, m, n, k);
+    check_buf(what, q, want_q.data(), m * ldq);
+}
+
+void test_gemm_dma() {
+    const size_t big = std::min(a_depth / 2, w_tiles / 2 * N);  // largest K that fits
+    for (int stall : {0, 20}) {
+        gnt_stall_pct = stall;
+        for (int t = 0; t < 40; t++) {
+            size_t m = rnd_range(1, static_cast<uint32_t>(t < 30 ? 2 * N + 5 : 2 * depth + 30));
+            size_t n = rnd_range(1, 3 * N + 2), k = rnd_range(0, 40);
+            test_gemm_accel(m, n, k, rnd() & 1, rnd() & 1, (rnd() % 4) != 0, gemm_i8_accel_dma,
+                            "gemm_i8_accel_dma");
+        }
+    }
+    gnt_stall_pct = 0;
+    test_gemm_accel(64, 64, 64, false, false, true, gemm_i8_accel_dma, "gemm_i8_accel_dma");
+    test_gemm_accel(64, 64, 64, true, true, true, gemm_i8_accel_dma, "gemm_i8_accel_dma");
+    test_gemm_accel(3 * depth + 1, N + 3, big, true, true, true, gemm_i8_accel_dma,
+                    "gemm_i8_accel_dma");
+    // K too large for half the weight tiles: falls back to gemm_i8_accel.
+    test_gemm_accel(5, N + 1, w_tiles / 2 * N + 1, true, true, true, gemm_i8_accel_dma,
+                    "gemm_i8_accel_dma fallback");
+    mem_reset();
 }
 
 void test_gemm() {
@@ -403,6 +953,38 @@ void test_convs() {
         test_conv(p, gemm_tile_accel);
 }
 
+// 64^3 GEMM through each driver path, cycles and array utilization, with
+// every CPU access costing one bus cycle (the real CPU takes several).
+void report_perf() {
+    const size_t m = 64, n = 64, k = 64;
+    mem_reset();
+    int8_t* a = mem_alloc<int8_t>(m * k);
+    int8_t* b = mem_alloc<int8_t>(k * n);
+    int32_t* c = mem_alloc<int32_t>(m * n);
+    std::vector<int32_t> want(m * n);
+    fill(a, m * k);
+    fill(b, k * n);
+    gemm_i8_i32(m, n, k, a, k, b, n, want.data(), n);
+    gnt_stall_pct = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        sa_accel_busy_clear();
+        uint64_t start = cycle, acc0 = bus_accesses;
+        if (pass == 0)
+            gemm_i8_accel(m, n, k, a, k, b, n, nullptr, c, n, nullptr, nullptr, 0);
+        else
+            gemm_i8_accel_dma(m, n, k, a, k, b, n, nullptr, c, n, nullptr, nullptr, 0);
+        uint64_t cycles = cycle - start;
+        uint32_t busy = sa_accel_busy_cycles();
+        check_buf("perf GEMM", c, want.data(), m * n);
+        std::printf("perf: 64x64x64 %s: %" PRIu64 " cycles, %" PRIu64 " CPU bus accesses, "
+                    "array busy %.0f%%, %.0f%% of peak MACs\n",
+                    pass ? "gemm_i8_accel_dma" : "gemm_i8_accel", cycles, bus_accesses - acc0,
+                    100.0 * busy / static_cast<double>(cycles),
+                    100.0 * static_cast<double>(m * n * k) / static_cast<double>(cycles) / (N * N));
+    }
+    mem_reset();
+}
+
 void close_trace() {
 #ifdef TRACE
     if (trace) {
@@ -435,15 +1017,23 @@ int main(int argc, char** argv) {
         return 1;
     }
     depth = sa_accel_depth();
-    std::printf("sa_accel N=%d DEPTH=%zu seed=%u\n", N, depth, seed);
+    hw_depth = sa_mmio_read(SA_REG_INFO) >> 16;
+    a_depth = sa_mmio_read(SA_REG_INFO2) & 0xffff;
+    w_tiles = sa_mmio_read(SA_REG_INFO2) >> 16;
+    std::printf("sa_accel N=%d DEPTH=%zu A_DEPTH=%zu W_TILES=%zu seed=%u\n", N, hw_depth, a_depth,
+                w_tiles, seed);
 
     test_regs();
     test_busy();
+    test_multipass();
+    test_dma();
     test_gemm();
+    test_gemm_dma();
     test_convs();
+    report_perf();
 
-    std::printf("%u checks, %u failures, %" PRIu64 " cycles, %" PRIu64 " bus accesses\n", checks,
-                failures, cycle, bus_accesses);
+    std::printf("%u checks, %u failures, %" PRIu64 " cycles, %" PRIu64 " bus accesses, %" PRIu64
+                " DMA words\n", checks, failures, cycle, bus_accesses, dma_words);
     std::printf(failures ? "FAILED\n" : "PASSED\n");
     top->final();
     close_trace();

@@ -95,7 +95,7 @@ parameters:
   AccelDepth:
     datatype: int
     paramtype: vlogparam
-    default: 256
+    default: 512
     description: "Rows in the accelerator's A and C buffers"
 
 targets:

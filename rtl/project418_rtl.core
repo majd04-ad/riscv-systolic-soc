@@ -11,11 +11,13 @@ filesets:
       - lowrisc:ibex:sim_shared
     files:
       - common/sdp_ram.sv
+      - common/pp_ram.sv
       - accel/sa_pe.sv
       - accel/sa_delay.sv
       - accel/sa_array.sv
       - accel/sa_core.sv
       - accel/sa_requant.sv
+      - soc/sa_dma.sv
       - soc/sa_accel.sv
       - soc/soc_top.sv
     file_type: systemVerilogSource
