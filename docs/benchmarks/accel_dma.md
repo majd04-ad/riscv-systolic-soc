@@ -44,6 +44,23 @@ CPU numbers are the published baseline.
 | 8x8x16_3x3_c32 | 294,912 | 160,041 | 3,852,910 | 4,005,903 | 442,706 | 9.0x | 27,157 | 10.5x | 77% | 68% | 187,198 | 21.4x | 85% |
 | 16x16x16_3x3_c32_s2 | 294,912 | 160,616 | 3,852,910 | 4,005,758 | 443,281 | 9.0x | 27,157 | 10.5x | 77% | 68% | 187,773 | 21.3x | 86% |
 
+## Ibex `maxperf`
+
+| GEMM (M x N x K) | MACs | CPU cycles | tile kernel | speedup | gemm_i8_accel | speedup | busy | gemm_i8_accel_dma | speedup | vs first MMIO version | cycles/MAC | busy | MAC util. | DMA + HW requant | speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 x 8 x 8 | 512 | 4,712 | 4,523 | 1.0x | 1,692 | 2.8x | 5% | 1,345 | 3.5x | 1.3x | 2.627 | 5% | 2% | 1,313 | 3.6x |
+| 16 x 16 x 16 | 4,096 | 34,992 | 27,178 | 1.3x | 7,090 | 4.9x | 7% | 2,576 | 13.6x | 2.8x | 0.629 | 14% | 10% | 2,404 | 14.6x |
+| 32 x 32 x 32 | 32,768 | 270,656 | 183,874 | 1.5x | 35,478 | 7.6x | 8% | 5,743 | 47.1x | 6.2x | 0.175 | 41% | 36% | 5,025 | 53.9x |
+| 64 x 64 x 64 | 262,144 | 2,130,528 | 1,341,613 | 1.6x | 205,630 | 10.4x | 10% | 20,820 | 102.3x | 9.9x | 0.079 | 84% | 79% | 20,695 | 102.9x |
+
+| Layer | MACs | im2col | CPU GEMM | CPU total | im2col + gemm_i8_accel | speedup | gemm_i8_accel_dma | vs first MMIO version | busy | MAC util. | im2col + gemm_i8_accel_dma | speedup | im2col share |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16x16x3_3x3_c8 | 55,296 | 151,910 | 461,090 | 609,452 | 252,752 | 2.4x | 7,526 | 13.4x | 49% | 46% | 159,436 | 3.8x | 95% |
+| 16x16x8_3x3_c16 | 294,912 | 300,730 | 2,394,402 | 2,681,004 | 492,006 | 5.4x | 24,490 | 7.8x | 79% | 75% | 325,220 | 8.2x | 92% |
+| 32x32x3_3x3_c16 | 442,368 | 611,382 | 3,679,266 | 4,275,372 | 1,416,842 | 3.0x | 39,285 | 20.5x | 74% | 70% | 650,667 | 6.6x | 94% |
+| 8x8x16_3x3_c32 | 294,912 | 133,714 | 2,376,290 | 2,502,956 | 344,266 | 7.3x | 26,168 | 8.1x | 80% | 70% | 159,882 | 15.7x | 84% |
+| 16x16x16_3x3_c32_s2 | 294,912 | 134,757 | 2,376,290 | 2,503,279 | 345,309 | 7.2x | 26,168 | 8.1x | 80% | 70% | 160,925 | 15.6x | 84% |
+
 ## What the numbers say
 
 - **64 x 64 x 64 GEMM: 21,224 cycles, 162x the CPU and 13.1x the first
@@ -65,6 +82,10 @@ CPU numbers are the published baseline.
   in_c = 3 layers go straight through the DMA engine's byte realignment
   (32x32x3 GEMM: 26.5x over the first version).
 
+- **`maxperf`** gives nearly the same accelerator cycles (20,820 at 64^3), so
+  against its faster CPU baseline the 64^3 GEMM is 102x and 9.9x over the
+  first version.
+
 Same caveats as before: single-cycle SRAM and bus, accelerator clocked with
 the CPU.
 
@@ -80,4 +101,6 @@ python3 sw/apps/bench_accel/compare.py \
     --prev docs/benchmarks/accel_mmio_small.txt
 ```
 
-Raw log: [`accel_dma_small.txt`](accel_dma_small.txt).
+Use `maxperf` for the other configuration. Raw logs:
+[`accel_dma_small.txt`](accel_dma_small.txt),
+[`accel_dma_maxperf.txt`](accel_dma_maxperf.txt).
