@@ -1,0 +1,83 @@
+# Accelerator with DMA and double-buffered weights
+
+The same GEMM and convolution cases as the [CPU-only baseline](cpu_baseline.md)
+and the [first MMIO version](accel_mmio.md), on the project SoC with the
+DMA engine, ping-pong buffers, multi-pass runs and double-buffered weights
+(see [`docs/soc/accelerator.md`](../soc/accelerator.md)).
+
+- **Program:** [`sw/apps/bench_accel`](../../sw/apps/bench_accel), same
+  cases, seed (418) and data as `bench_cpu`.
+- **Platform:** `soc_top` in Verilator 5.020: Ibex v2.1.0, 1 MB single-cycle
+  SRAM, `sa_accel` with N = 4, DEPTH 512, A_DEPTH 4096, W_TILES 128, the DMA
+  engine as the second bus host.
+- **Compiler:** GCC 13.2, `-march=rv32imc_zicsr -O2`, as before.
+- **Check:** every INT32 result (16 GEMM, 25 convolution, 41 in all) hashes
+  to the bench_cpu host reference; the INT8 outputs of the hardware
+  requantization (rq, dmarq) are checked on target against
+  `requant_i32_to_i8` of the CPU result. All matched.
+- `bench_cpu` on the new `soc_top` gives the cycle counts of
+  [`cpu_baseline_small.txt`](cpu_baseline_small.txt): the second bus host
+  does not change the CPU's timing.
+
+Variants: *tile kernel* and *gemm_i8_accel* are the CPU-copy drivers of the
+first version, now on the new hardware; *gemm_i8_accel_dma* is the DMA
+driver; *DMA + HW requant* is the same with INT8 output. **busy** is the
+share of the time a run was in progress (the `BUSY_CYC` counter), **MAC
+util.** is MACs / (16 x cycles). *vs first MMIO version* compares with
+`gemm_i8_accel` in [`accel_mmio_small.txt`](accel_mmio_small.txt).
+CPU numbers are the published baseline.
+
+## Ibex `small`
+
+| GEMM (M x N x K) | MACs | CPU cycles | tile kernel | speedup | gemm_i8_accel | speedup | busy | gemm_i8_accel_dma | speedup | vs first MMIO version | cycles/MAC | busy | MAC util. | DMA + HW requant | speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 x 8 x 8 | 512 | 7,345 | 6,079 | 1.2x | 2,246 | 3.3x | 4% | 1,621 | 4.5x | 1.4x | 3.166 | 4% | 2% | 1,595 | 4.6x |
+| 16 x 16 x 16 | 4,096 | 55,737 | 36,731 | 1.5x | 9,430 | 5.9x | 5% | 3,073 | 18.1x | 3.1x | 0.750 | 12% | 8% | 2,878 | 19.4x |
+| 32 x 32 x 32 | 32,768 | 435,529 | 249,717 | 1.7x | 47,430 | 9.2x | 6% | 6,550 | 66.5x | 7.3x | 0.200 | 36% | 31% | 5,764 | 75.6x |
+| 64 x 64 x 64 | 262,144 | 3,445,353 | 1,824,635 | 1.9x | 276,838 | 12.4x | 7% | 21,224 | 162.3x | 13.1x | 0.081 | 83% | 77% | 21,039 | 163.8x |
+
+| Layer | MACs | im2col | CPU GEMM | CPU total | im2col + gemm_i8_accel | speedup | gemm_i8_accel_dma | vs first MMIO version | busy | MAC util. | im2col + gemm_i8_accel_dma | speedup | im2col share |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16x16x3_3x3_c8 | 55,296 | 192,937 | 739,630 | 929,019 | 325,678 | 2.9x | 7,730 | 17.2x | 47% | 45% | 200,667 | 4.6x | 96% |
+| 16x16x8_3x3_c16 | 294,912 | 365,737 | 3,873,070 | 4,224,679 | 627,586 | 6.7x | 25,132 | 10.4x | 77% | 73% | 390,869 | 10.8x | 94% |
+| 32x32x3_3x3_c16 | 442,368 | 776,361 | 5,907,502 | 6,668,587 | 1,836,494 | 3.6x | 39,967 | 26.5x | 73% | 69% | 816,328 | 8.2x | 95% |
+| 8x8x16_3x3_c32 | 294,912 | 160,041 | 3,852,910 | 4,005,903 | 442,706 | 9.0x | 27,157 | 10.5x | 77% | 68% | 187,198 | 21.4x | 85% |
+| 16x16x16_3x3_c32_s2 | 294,912 | 160,616 | 3,852,910 | 4,005,758 | 443,281 | 9.0x | 27,157 | 10.5x | 77% | 68% | 187,773 | 21.3x | 86% |
+
+## What the numbers say
+
+- **64 x 64 x 64 GEMM: 21,224 cycles, 162x the CPU and 13.1x the first
+  MMIO version (278,115).** 0.081 cycles per MAC; the array is running 83%
+  of the time and does 77% of its peak MACs, against 7% busy before.
+- **Where it comes from.** A crosses the bus once (1,024 words) instead of
+  16 times, the K loop runs in hardware (16 passes per run, 68 cycles each
+  thanks to the double-buffered weights), and the DMA engine drains C and
+  loads the next weights during the run, so the bus work (about 5,400 words)
+  hides under 17,550 cycles of compute. The rest is the first A load, the
+  last C drain and the CPU programming each transfer.
+- **Small GEMMs are driver-bound:** 8^3 is only 4.5x, the fixed cost of
+  setting up a few DMA transfers dominates.
+- **Convolution: the GEMM part is 10x to 26x faster than the first
+  version, a whole layer 4.6x to 21x faster than the CPU.** im2col on the
+  CPU is now 85 to 96% of a layer's time, so it is the next thing to move
+  into hardware (a gather in the DMA engine).
+- **Unaligned rows are no longer a penalty.** The K = 27 patch rows of the
+  in_c = 3 layers go straight through the DMA engine's byte realignment
+  (32x32x3 GEMM: 26.5x over the first version).
+
+Same caveats as before: single-cycle SRAM and bus, accelerator clocked with
+the CPU.
+
+## Reproducing
+
+```sh
+make -C sim/soc CONFIG=small
+make -C sw/apps/bench_accel run CONFIG=small \
+    SIM=$PWD/sim/soc/build/small-n4-d512/sim-verilator/Vsoc_top
+python3 sw/apps/bench_accel/compare.py \
+    sw/apps/bench_cpu/build/host/dim4/bench.log \
+    docs/benchmarks/accel_dma_small.txt docs/benchmarks/cpu_baseline_small.txt \
+    --prev docs/benchmarks/accel_mmio_small.txt
+```
+
+Raw log: [`accel_dma_small.txt`](accel_dma_small.txt).
