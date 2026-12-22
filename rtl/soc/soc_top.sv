@@ -29,9 +29,14 @@
  *   0x0004_0000  64 kB  sa_accel (register map in rtl/soc/sa_accel.sv)
  *   0x0010_0000  1 MB   SRAM
  *
- * Apart from the extra device this is the unmodified Simple System, so
- * software that does not touch the accelerator runs cycle for cycle as on
- * the Simple System.
+ * The accelerator's DMA engine is a second bus host. bus.sv gives the
+ * lower host index priority, so the CPU's data accesses always win and the
+ * DMA engine takes the cycles the CPU leaves free. The accelerator's
+ * interrupt goes to Ibex fast interrupt 0 (mip bit 16).
+ *
+ * Apart from the extra device and host this is the unmodified Simple
+ * System, so software that does not touch the accelerator runs cycle for
+ * cycle as on the Simple System.
  */
 
 module soc_top (
@@ -58,12 +63,13 @@ module soc_top (
   parameter bit                 BranchPredictor          = 1'b0;
   parameter                     SRAMInitFile             = "";
   parameter int unsigned        AccelN                   = 4;
-  parameter int unsigned        AccelDepth               = 256;
+  parameter int unsigned        AccelDepth               = 512;
 
   logic clk_sys = 1'b0, rst_sys_n;
 
   typedef enum logic {
-    CoreD
+    CoreD,
+    AccelDma
   } bus_host_e;
 
   typedef enum logic[1:0] {
@@ -74,10 +80,11 @@ module soc_top (
   } bus_device_e;
 
   localparam int NrDevices = 4;
-  localparam int NrHosts = 1;
+  localparam int NrHosts = 2;
 
   // interrupts
   logic timer_irq;
+  logic accel_irq;
 
   // host and device signals
   logic           host_req    [NrHosts];
@@ -250,7 +257,7 @@ module soc_top (
       .irq_software_i         (1'b0),
       .irq_timer_i            (timer_irq),
       .irq_external_i         (1'b0),
-      .irq_fast_i             (15'b0),
+      .irq_fast_i             ({14'b0, accel_irq}),
       .irq_nm_i               (1'b0),
 
       .scramble_key_valid_i   ('0),
@@ -343,6 +350,17 @@ module soc_top (
     .rdata_o  (device_rdata[Accel]),
     .err_o    (device_err[Accel]),
 
+    .host_req_o    (host_req[AccelDma]),
+    .host_gnt_i    (host_gnt[AccelDma]),
+    .host_addr_o   (host_addr[AccelDma]),
+    .host_we_o     (host_we[AccelDma]),
+    .host_be_o     (host_be[AccelDma]),
+    .host_wdata_o  (host_wdata[AccelDma]),
+    .host_rvalid_i (host_rvalid[AccelDma]),
+    .host_rdata_i  (host_rdata[AccelDma]),
+    .host_err_i    (host_err[AccelDma]),
+
+    .irq_o    (accel_irq),
     .busy_o   ()
   );
 

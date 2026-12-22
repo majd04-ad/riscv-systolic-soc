@@ -6,7 +6,7 @@ Final engineering project by Majd and Jobran.
 
 ## Status
 
-Early setup. First target is a 4x4 INT8 weight-stationary array (INT32 accumulation), parameterized so it can grow to 8x8. The array core and requantization stage are in `rtl/accel` with a Verilator testbench that checks them against the C library; see [docs/accel/systolic_array.md](docs/accel/systolic_array.md). It is connected to Ibex as a memory-mapped device with on-chip buffers and a C driver ([docs/soc/accelerator.md](docs/soc/accelerator.md)); with the CPU moving the data it runs a 64^3 GEMM 12.4x and a convolution layer up to 9.0x faster than the CPU alone ([docs/benchmarks/accel_mmio.md](docs/benchmarks/accel_mmio.md)). The FPGA board is not chosen yet, so RTL stays vendor-neutral and board files live only under `fpga/`.
+Early setup. First target is a 4x4 INT8 weight-stationary array (INT32 accumulation), parameterized so it can grow to 8x8. The array core and requantization stage are in `rtl/accel` with a Verilator testbench that checks them against the C library; see [docs/accel/systolic_array.md](docs/accel/systolic_array.md). It is connected to Ibex as a memory-mapped device with ping-pong on-chip buffers, a DMA engine on the bus and a C driver ([docs/soc/accelerator.md](docs/soc/accelerator.md)); the array's weights are double-buffered. With the DMA engine moving the data a 64^3 GEMM runs 162x faster than on the CPU alone, with the array busy 83% of the time, and a whole convolution layer, CPU im2col included, up to 21x ([docs/benchmarks/accel_dma.md](docs/benchmarks/accel_dma.md); the first, CPU-copy version is in [accel_mmio.md](docs/benchmarks/accel_mmio.md)). The FPGA board is not chosen yet, so RTL stays vendor-neutral and board files live only under `fpga/`.
 
 ## Repository layout
 
@@ -16,7 +16,7 @@ Early setup. First target is a 4x4 INT8 weight-stationary array (INT32 accumulat
 | `rtl/soc/`          | Accelerator bus wrapper (`sa_accel`: registers, buffers, sequencer) and SoC top (Ibex Simple System + accelerator); DMA later |
 | `rtl/common/`       | Shared packages and small utility modules                                                                                     |
 | `sw/lib/`           | Reference GEMM, im2col and requantization in C                                                                                |
-| `sw/driver/`        | Accelerator driver: `gemm_tile_accel` tile kernel and `gemm_i8_accel`                                                         |
+| `sw/driver/`        | Accelerator driver: `gemm_tile_accel` tile kernel, `gemm_i8_accel` (CPU copies) and `gemm_i8_accel_dma` (DMA)                 |
 | `sw/apps/`          | Test programs and benchmarks (GEMM, im2col convolution)                                                                       |
 | `sim/tb/`           | Verilator testbench for the array core (`make -C sim/tb`, `N=8` for 8x8)                                                      |
 | `sim/accel/`        | Verilator testbench for the bus wrapper with the real driver (`make -C sim/accel`)                                            |

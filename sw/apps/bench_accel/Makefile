@@ -7,7 +7,7 @@
 #                    run in Verilator, check every output against the
 #                    bench_cpu host reference, print speedup tables
 #
-# See docs/benchmarks/accel_mmio.md for how to build the simulator.
+# See docs/benchmarks/accel_dma.md for how to build the simulator.
 
 ACCEL_DIM ?= 4
 OPT       ?= -O2

@@ -12,7 +12,8 @@
 //
 // Valid and ready are dropped at random (stall percentage per test) to
 // exercise back-pressure. Directed tests check the latency, the one row
-// per cycle throughput and that a new weight tile waits for rows in flight.
+// per cycle throughput, the ordering of weight tiles and rows with the
+// double-buffered weights, and back-to-back tiles with no pipeline drain.
 //
 //   ./Vtb_top [seed]
 //
@@ -397,31 +398,48 @@ void test_latency_throughput() {
     }
 }
 
-// A new weight tile must wait until every row in flight has left the
-// array, and rows must not be accepted while it waits or loads.
+// Weight double buffering. A new tile loads into the bank no row in flight
+// uses, so it is accepted at once while rows of the previous tile are still
+// in the array (even with the output stalled). The tile after that reuses
+// the first bank and must wait until the last row of the first tile has
+// left. Rows are never accepted while a weight beat waits or a tile is
+// partly loaded, and every row uses the tile that preceded it.
 void test_weight_ordering() {
-    int8_t w1[N][N], w2[N][N];
+    int8_t w1[N][N], w2[N][N], w3[N][N];
     std::vector<RowI8> a;
     std::vector<RowI32> acc;
     std::vector<RowI32> got;
     size_t in = 0;
+    const size_t n1 = static_cast<size_t>(LATENCY), n2 = 3;
 
     stall_pct = 0;
     rand_tile(w1);
     rand_tile(w2);
-    rand_rows(LATENCY + 2, a, acc);
+    rand_tile(w3);
+    rand_rows(n1 + n2 + 2 * N + 3, a, acc);
     load_weights(w1);
 
-    // Fill the pipeline with the output stalled.
+    auto set_row = [&](size_t i) {
+        for (int p = 0; p < N; p++) {
+            top->a_data_i[p] = static_cast<uint8_t>(a[i][p]);
+            top->a_acc_i[p] = static_cast<uint32_t>(acc[i][p]);
+        }
+    };
+    auto collect = [&]() {
+        if (top->c_valid_o && top->c_ready_i) {
+            RowI32 row;
+            for (int j = 0; j < N; j++)
+                row[j] = static_cast<int32_t>(top->c_data_o[j]);
+            got.push_back(row);
+        }
+    };
+
+    // Fill the pipeline with rows of w1, the output stalled.
     top->c_ready_i = 0;
     for (int t = 0; t < 3 * N + 4; t++) {
-        top->a_valid_i = in < a.size();
-        if (in < a.size()) {
-            for (int p = 0; p < N; p++) {
-                top->a_data_i[p] = static_cast<uint8_t>(a[in][p]);
-                top->a_acc_i[p] = static_cast<uint32_t>(acc[in][p]);
-            }
-        }
+        top->a_valid_i = in < n1 + 1;
+        if (in < a.size())
+            set_row(in);
         top->eval();
         if (top->a_valid_i && top->a_ready_o)
             in++;
@@ -429,70 +447,175 @@ void test_weight_ordering() {
     }
     top->a_valid_i = 0;
     top->eval();
-    CHECK(in == static_cast<size_t>(LATENCY), "pipeline took %zu rows while stalled, want %d", in,
-          LATENCY);
+    CHECK(in == n1, "pipeline took %zu rows while stalled, want %zu", in, n1);
     CHECK(top->busy_o, "busy_o low with rows in flight");
 
-    // Offer the first row of the new tile while rows are still in flight.
-    set_w_beat(w2[0]);
-    top->w_valid_i = 1;
-    top->a_valid_i = 1;  // the next row is waiting too
-    for (int t = 0; t < 5; t++) {
+    // w2 goes into the other bank straight away, the array still frozen.
+    // A row offered alongside must wait.
+    set_row(in);
+    for (int p = 0; p < N; p++) {
+        set_w_beat(w2[p]);
+        top->w_valid_i = 1;
+        top->a_valid_i = 1;
         top->eval();
-        CHECK(!top->w_ready_o, "weights accepted with rows in flight");
+        CHECK(top->w_ready_o, "w2 beat %d refused with only w1 rows in flight", p);
         CHECK(!top->a_ready_o, "row accepted while a weight beat is waiting");
         tick();
+        if (p + 1 < N) {
+            top->w_valid_i = 0;
+            top->eval();
+            CHECK(!top->a_ready_o, "row accepted during a partial weight load");
+        }
     }
+    top->w_valid_i = 0;
+    top->a_valid_i = 0;
+    top->eval();
 
-    // Drain. The weight beat must not go in until the last result has left.
+    // w3 would overwrite the bank of the w1 rows still in the array.
+    set_w_beat(w3[0]);
+    top->w_valid_i = 1;
+    for (int t = 0; t < 4; t++) {
+        top->eval();
+        CHECK(!top->w_ready_o, "w3 accepted while rows of w1 are in flight");
+        tick();
+    }
+    top->w_valid_i = 0;
+
+    // Release the output; n2 rows go in with w2, then w3 is offered again
+    // and must be taken exactly when the last w1 row has come out.
     top->c_ready_i = 1;
+    size_t end2 = n1 + n2;
     bool w_taken = false;
     for (int t = 0; t < 4 * N + 8 && !w_taken; t++) {
+        bool offer_w = in == end2;
+        top->a_valid_i = in < end2;
+        if (in < end2)
+            set_row(in);
+        top->w_valid_i = offer_w;
+        top->eval();
+        if (offer_w && top->w_ready_o) {
+            CHECK(got.size() == n1, "w3 accepted with %zu of %zu w1 results out", got.size(), n1);
+            w_taken = true;
+        }
+        collect();
+        if (top->a_valid_i && top->a_ready_o)
+            in++;
+        tick();
+    }
+    top->w_valid_i = 0;
+    top->a_valid_i = 0;
+    CHECK(w_taken, "w3 beat never accepted");
+    for (int p = 1; p < N; p++) {
+        set_w_beat(w3[p]);
+        top->w_valid_i = 1;
+        top->eval();
+        CHECK(top->w_ready_o, "w3 beat %d refused", p);
+        collect();
+        tick();
+    }
+    top->w_valid_i = 0;
+
+    // The remaining rows run with w3.
+    uint64_t start = cycle;
+    while (got.size() < a.size()) {
+        top->a_valid_i = in < a.size();
+        if (in < a.size())
+            set_row(in);
+        top->eval();
+        collect();
+        if (top->a_valid_i && top->a_ready_o)
+            in++;
+        tick();
+        if (cycle - start > kTimeout)
+            timeout("test_weight_ordering");
+    }
+    idle_inputs();
+    top->eval();
+    for (size_t i = 0; i < got.size(); i++) {
+        const int8_t(*w)[N] = i < n1 ? w1 : i < end2 ? w2 : w3;
+        RowI32 want = tile_ref(w, a[i], acc[i]);
+        check_i32(i < n1 ? "rows of w1" : i < end2 ? "rows of w2" : "rows of w3", got[i].data(),
+                  want.data(), N);
+    }
+}
+
+// Tiles and rows sent back to back with no back-pressure, as the SoC
+// sequencer does: with the weights double-buffered, a pass of R rows costs
+// R + N cycles (the weight load), with no drain between passes.
+void test_back_to_back_tiles() {
+    const int tiles = 5;
+    const size_t rows = 2 * N + 3;
+    std::vector<std::array<std::array<int8_t, N>, N>> w(tiles);
+    std::vector<RowI8> a;
+    std::vector<RowI32> acc;
+    std::vector<RowI32> got;
+    std::vector<uint64_t> w_cycle;
+
+    stall_pct = 0;
+    for (auto& t : w)
+        for (auto& row : t)
+            for (auto& v : row)
+                v = rnd_i8();
+    rand_rows(tiles * rows, a, acc);
+
+    size_t in = 0;
+    int tile = 0, beat = 0;
+    uint64_t start = cycle;
+    while (got.size() < a.size()) {
+        // Weights of tile t go out once the rows of tile t - 1 are all in.
+        bool want_w = tile < tiles && in == static_cast<size_t>(tile) * rows;
+        top->w_valid_i = want_w;
+        top->a_valid_i = !want_w && in < a.size();
+        if (want_w)
+            for (int j = 0; j < N; j++)
+                top->w_data_i[j] = static_cast<uint8_t>(w[tile][beat][j]);
+        if (in < a.size())
+            for (int p = 0; p < N; p++) {
+                top->a_data_i[p] = static_cast<uint8_t>(a[in][p]);
+                top->a_acc_i[p] = static_cast<uint32_t>(acc[in][p]);
+            }
+        top->c_ready_i = 1;
         top->eval();
         if (top->c_valid_o) {
-            CHECK(!top->w_ready_o, "weights accepted before the array drained");
             RowI32 row;
             for (int j = 0; j < N; j++)
                 row[j] = static_cast<int32_t>(top->c_data_o[j]);
             got.push_back(row);
         }
-        if (top->w_ready_o) {
-            CHECK(got.size() == in, "weights accepted with %zu of %zu results out", got.size(), in);
-            w_taken = true;
+        if (want_w && top->w_ready_o) {
+            if (beat == 0)
+                w_cycle.push_back(cycle);
+            if (++beat == N) {
+                beat = 0;
+                tile++;
+            }
         }
+        if (top->a_valid_i && top->a_ready_o)
+            in++;
         tick();
+        if (cycle - start > kTimeout)
+            timeout("test_back_to_back_tiles");
     }
-    CHECK(w_taken, "weight beat never accepted");
-    for (size_t i = 0; i < got.size() && i < in; i++) {
-        RowI32 want = tile_ref(w1, a[i], acc[i]);
-        check_i32("rows before the new tile", got[i].data(), want.data(), N);
-    }
-
-    // A partly loaded tile also blocks rows.
-    top->w_valid_i = 0;
-    top->a_valid_i = 1;
+    idle_inputs();
     top->eval();
-    if (N > 1)
-        CHECK(!top->a_ready_o, "row accepted during a partial weight load");
-    top->a_valid_i = 0;
-    for (int p = 1; p < N; p++) {
-        set_w_beat(w2[p]);
-        top->w_valid_i = 1;
-        top->eval();
-        CHECK(top->w_ready_o, "weight beat %d refused on an idle array", p);
-        tick();
-    }
-    top->w_valid_i = 0;
-    top->eval();
+    uint64_t cycles = cycle - start;
 
-    // The remaining rows run with the new tile.
-    std::vector<RowI8> rest(a.begin() + static_cast<long>(in), a.end());
-    std::vector<RowI32> rest_acc(acc.begin() + static_cast<long>(in), acc.end());
-    StreamResult r = stream_rows(rest, rest_acc);
-    for (size_t i = 0; i < rest.size(); i++) {
-        RowI32 want = tile_ref(w2, rest[i], rest_acc[i]);
-        check_i32("rows after the new tile", r.c[i].data(), want.data(), N);
+    for (size_t i = 0; i < got.size(); i++) {
+        int8_t wt[N][N];
+        for (int p = 0; p < N; p++)
+            for (int j = 0; j < N; j++)
+                wt[p][j] = w[i / rows][p][j];
+        RowI32 want = tile_ref(wt, a[i], acc[i]);
+        check_i32("back-to-back tiles", got[i].data(), want.data(), N);
     }
+    // The last result leaves LATENCY - 1 cycles after the last row goes in.
+    uint64_t want_cycles = static_cast<uint64_t>(tiles) * (rows + N) + LATENCY;
+    CHECK(cycles == want_cycles, "%d tiles of %zu rows took %" PRIu64 " cycles, want %" PRIu64,
+          tiles, rows, cycles, want_cycles);
+    for (size_t t = 1; t < w_cycle.size(); t++)
+        CHECK(w_cycle[t] - w_cycle[t - 1] == rows + N, "tile %zu loaded %" PRIu64
+              " cycles after the previous one, want %zu", t, w_cycle[t] - w_cycle[t - 1],
+              rows + N);
 }
 
 void run_gemm(size_t m, size_t n, size_t k, bool extreme) {
@@ -615,8 +738,9 @@ void test_requant_random() {
 }
 
 // Cycle count of one GEMM with no back-pressure, for a rough utilization
-// figure. Includes weight loads and the drain between tiles, which a
-// double-buffered weight register would hide later.
+// figure. gemm_tile_hw waits for every pass to drain before the next one,
+// so this includes the drain that the double-buffered weights let the SoC
+// sequencer hide (see test_back_to_back_tiles).
 void report_perf() {
     const size_t m = 64, n = 64, k = 64;
     stall_pct = 0;
@@ -662,6 +786,7 @@ int main(int argc, char** argv) {
 
     test_latency_throughput();
     test_weight_ordering();
+    test_back_to_back_tiles();
     test_gemm_random();
     test_conv_and_requant();
     test_requant_random();

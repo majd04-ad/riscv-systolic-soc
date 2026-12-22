@@ -15,9 +15,17 @@
  *   rq             gemm_i8_accel with hardware requantization, reading
  *                  back only the INT8 result (checked on target against
  *                  requant_i32_to_i8 of the CPU result)
+ *   dma            gemm_i8_accel_dma: the DMA engine moves the data, each
+ *                  run does the whole K reduction, and loads and stores
+ *                  overlap with the array working
+ *   dmarq          gemm_i8_accel_dma with hardware requantization (INT8
+ *                  result only)
  *
  * Output, one line per measurement:
  *   BENCH <kind> <name> <phase> cycles=<n> instret=<n> macs=<n> hash=<hex>
+ *         [busy=<n>]
+ * busy is the number of cycles the accelerator was running during the
+ * measurement (accelerator phases only), for the array utilization.
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -149,6 +157,21 @@ static void put_hex(uint32_t v)
         test_putc("0123456789abcdef"[(v >> i) & 0xf]);
 }
 
+static int busy_valid;
+static uint32_t busy_cycles;
+
+/* Start counting accelerator busy cycles for the next report. */
+static void busy_start(void)
+{
+    sa_accel_busy_clear();
+}
+
+static void busy_stop(void)
+{
+    busy_cycles = sa_accel_busy_cycles();
+    busy_valid = 1;
+}
+
 static void report(const char *kind, const char *name, const char *phase,
                    sample s, uint32_t macs, uint32_t hash)
 {
@@ -166,6 +189,11 @@ static void report(const char *kind, const char *name, const char *phase,
     put_u32(macs);
     test_puts(" hash=");
     put_hex(hash);
+    if (busy_valid) {
+        test_puts(" busy=");
+        put_u32(busy_cycles);
+        busy_valid = 0;
+    }
     test_putc('\n');
 }
 
@@ -193,6 +221,15 @@ static void clear_i32(int32_t *dst, size_t count)
 
     for (i = 0; i < count; i++)
         dst[i] = 0x5a5a5a5a;
+}
+
+/* Poison the INT8 output so a run that writes nothing cannot pass. */
+static void clear_q(size_t count)
+{
+    size_t i;
+
+    for (i = 0; i < count; i++)
+        buf_q[i] = 0x5a;
 }
 
 /* Hash of requant_i32_to_i8 applied to src, computed in buf_q. */
@@ -225,30 +262,58 @@ static void bench_gemm(const gemm_case *gc)
     h_rq = requant_hash(buf_c, m * n);
 
     clear_i32(buf_c, m * n);
+    busy_start();
     s = sample_now();
     gemm_i8_i32_tiled(m, n, k, buf_a, k, buf_b, n, buf_c, n, gemm_tile_accel);
     s = sample_since(s);
+    busy_stop();
     h = hash_bytes(buf_c, m * n * sizeof(int32_t));
     report("gemm", gc->name, "tile", s, macs, h);
     if (h != h_plain)
         mismatch(gc->name, "gemm_tile_accel differs from the CPU");
 
     clear_i32(buf_c, m * n);
+    busy_start();
     s = sample_now();
     gemm_i8_accel(m, n, k, buf_a, k, buf_b, n, NULL, buf_c, n, NULL, NULL, 0);
     s = sample_since(s);
+    busy_stop();
     h = hash_bytes(buf_c, m * n * sizeof(int32_t));
     report("gemm", gc->name, "accel", s, macs, h);
     if (h != h_plain)
         mismatch(gc->name, "gemm_i8_accel differs from the CPU");
 
+    busy_start();
     s = sample_now();
     gemm_i8_accel(m, n, k, buf_a, k, buf_b, n, NULL, NULL, 0, &rq_params, buf_q, n);
     s = sample_since(s);
+    busy_stop();
     h = hash_bytes(buf_q, m * n);
     report("gemm", gc->name, "rq", s, macs, h);
     if (h != h_rq)
         mismatch(gc->name, "hardware requantization differs from requant_i32_to_i8");
+
+    clear_i32(buf_c, m * n);
+    busy_start();
+    s = sample_now();
+    gemm_i8_accel_dma(m, n, k, buf_a, k, buf_b, n, NULL, buf_c, n, NULL, NULL, 0);
+    s = sample_since(s);
+    busy_stop();
+    h = hash_bytes(buf_c, m * n * sizeof(int32_t));
+    report("gemm", gc->name, "dma", s, macs, h);
+    if (h != h_plain)
+        mismatch(gc->name, "gemm_i8_accel_dma differs from the CPU");
+
+    clear_q(m * n);
+    busy_start();
+    s = sample_now();
+    gemm_i8_accel_dma(m, n, k, buf_a, k, buf_b, n, NULL, NULL, 0, &rq_params, buf_q, n);
+    s = sample_since(s);
+    busy_stop();
+    h = hash_bytes(buf_q, m * n);
+    report("gemm", gc->name, "dmarq", s, macs, h);
+    if (h != h_rq)
+        mismatch(gc->name, "gemm_i8_accel_dma requantization differs from requant_i32_to_i8");
 }
 
 static void bench_conv(const conv_case *cc)
@@ -285,9 +350,11 @@ static void bench_conv(const conv_case *cc)
 
     /* The library convolution, unchanged, with the accelerator tile kernel. */
     clear_i32(buf_out, out_n);
+    busy_start();
     s = sample_now();
     conv2d_im2col_i8_i32(p, buf_in, buf_w, NULL, buf_col, buf_out, gemm_tile_accel);
     s = sample_since(s);
+    busy_stop();
     h = hash_bytes(buf_out, out_n * sizeof(int32_t));
     report("conv", cc->name, "tile", s, macs, h);
     if (h != h_out)
@@ -295,23 +362,51 @@ static void bench_conv(const conv_case *cc)
 
     /* GEMM phase only; buf_col still holds the patch matrix. */
     clear_i32(buf_out, out_n);
+    busy_start();
     s = sample_now();
     gemm_i8_accel(rows, p->out_c, k, buf_col, k, buf_w, p->out_c, NULL,
                   buf_out, p->out_c, NULL, NULL, 0);
     s = sample_since(s);
+    busy_stop();
     h = hash_bytes(buf_out, out_n * sizeof(int32_t));
     report("conv", cc->name, "accel", s, macs, h);
     if (h != h_out)
         mismatch(cc->name, "gemm_i8_accel differs from the CPU");
 
+    busy_start();
     s = sample_now();
     gemm_i8_accel(rows, p->out_c, k, buf_col, k, buf_w, p->out_c, NULL,
                   NULL, 0, &rq_params, buf_q, p->out_c);
     s = sample_since(s);
+    busy_stop();
     h = hash_bytes(buf_q, out_n);
     report("conv", cc->name, "rq", s, macs, h);
     if (h != h_rq)
         mismatch(cc->name, "hardware requantization differs from requant_i32_to_i8");
+
+    clear_i32(buf_out, out_n);
+    busy_start();
+    s = sample_now();
+    gemm_i8_accel_dma(rows, p->out_c, k, buf_col, k, buf_w, p->out_c, NULL,
+                      buf_out, p->out_c, NULL, NULL, 0);
+    s = sample_since(s);
+    busy_stop();
+    h = hash_bytes(buf_out, out_n * sizeof(int32_t));
+    report("conv", cc->name, "dma", s, macs, h);
+    if (h != h_out)
+        mismatch(cc->name, "gemm_i8_accel_dma differs from the CPU");
+
+    clear_q(out_n);
+    busy_start();
+    s = sample_now();
+    gemm_i8_accel_dma(rows, p->out_c, k, buf_col, k, buf_w, p->out_c, NULL,
+                      NULL, 0, &rq_params, buf_q, p->out_c);
+    s = sample_since(s);
+    busy_stop();
+    h = hash_bytes(buf_q, out_n);
+    report("conv", cc->name, "dmarq", s, macs, h);
+    if (h != h_rq)
+        mismatch(cc->name, "gemm_i8_accel_dma requantization differs from requant_i32_to_i8");
 }
 
 int main(void)

@@ -9,7 +9,7 @@
 
 CONFIG  ?= small
 N       ?= 4
-DEPTH   ?= 256
+DEPTH   ?= 512
 FUSESOC ?= fusesoc
 
 ROOT    := $(abspath ../..)
