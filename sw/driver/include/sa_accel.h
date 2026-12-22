@@ -25,6 +25,10 @@
  *                       A rows is fetched once and reused for every output
  *                       column block, and the next block's operands load
  *                       while the current one computes.
+ *   conv2d_i8_accel_dma a whole convolution layer as gemm_i8_accel_dma, with
+ *                       the DMA engine gathering the im2col patch rows
+ *                       straight from the HWC input, so the patch matrix is
+ *                       never built in memory.
  *
  * Call sa_accel_init() once before any of them.
  *
@@ -40,6 +44,7 @@
 #include <stdint.h>
 
 #include "accel_config.h"
+#include "conv.h"
 #include "gemm.h"
 #include "requant.h"
 
@@ -73,6 +78,12 @@
 #define SA_REG_DMA_ROWS 0x060u
 #define SA_REG_DMA_EXT_STRIDE 0x064u
 #define SA_REG_DMA_LOC_STRIDE 0x068u
+#define SA_REG_IM_SIZE  0x06Cu
+#define SA_REG_IM_CHAN  0x070u
+#define SA_REG_IM_KERNEL 0x074u
+#define SA_REG_IM_PAD   0x078u
+#define SA_REG_IM_OUT_W 0x07Cu
+#define SA_REG_IM_START 0x080u
 
 #define SA_W_OFF        0x0400u
 #define SA_Q_OFF        0x2000u
@@ -80,6 +91,8 @@
 #define SA_C_OFF        0x8000u
 
 #define SA_ID_VALUE     0x53410002u
+
+#define SA_INFO_IM2COL   (1u << 8)
 
 #define SA_CTRL_START    (1u << 0)
 #define SA_CTRL_RQ       (1u << 1)
@@ -97,6 +110,7 @@
 
 #define SA_DMA_START    (1u << 0)
 #define SA_DMA_TO_MEM   (1u << 1)
+#define SA_DMA_IM2COL   (1u << 2)
 
 /* Smallest power of two >= x, for x <= 64. */
 #define SA_POW2_CEIL(x) ((x) <= 1 ? 1u : (x) <= 2 ? 2u : (x) <= 4 ? 4u : \
@@ -163,6 +177,22 @@ int sa_dma_to_accel(uint32_t loc, size_t loc_stride, const void *src, size_t src
 int sa_dma_from_accel(void *dst, size_t dst_stride, uint32_t loc, size_t loc_stride,
                       size_t bytes, size_t rows);
 
+/*
+ * One im2col transfer, started and waited for: rows rows of the im2col
+ * patch matrix of the HWC tensor in (layer p), starting with output pixel
+ * first (row-major, oy * out_w + ox), each row im2col_cols(p) bytes in the
+ * (ky, kx, c) order of im2col_hwc_i8, written to loc + r * loc_stride.
+ * Padding becomes zeros. Return 0, or -1 if the hardware has no im2col
+ * mode, a size does not fit its registers (16 bits for in_h, in_w, in_c,
+ * out_w and the row length, 8 bits for kernel, stride and padding) or the
+ * engine reported an error.
+ */
+int sa_dma_im2col(uint32_t loc, size_t loc_stride, const conv2d_params *p,
+                  const int8_t *in, size_t first, size_t rows);
+
+/* 1 if the DMA engine has the im2col mode (valid after sa_accel_init). */
+int sa_accel_has_im2col(void);
+
 /* gemm_tile_fn running one tile pass on the accelerator. */
 void gemm_tile_accel(const int8_t w[ACCEL_DIM][ACCEL_DIM],
                      const int8_t *a, size_t lda,
@@ -196,5 +226,27 @@ void gemm_i8_accel_dma(size_t m, size_t n, size_t k,
                        const int32_t *bias,
                        int32_t *c, size_t ldc,
                        const requant_params *rq, int8_t *q, size_t ldq);
+
+/*
+ * A whole convolution layer on the accelerator, the result of
+ * conv2d_im2col_i8_i32 (and conv2d_direct_i8_i32):
+ *
+ *   out (out_h * out_w x out_c) = im2col(in) * w + bias,   HWC / HWIO layouts
+ *
+ * The DMA engine gathers the patch rows from in for each block of output
+ * pixels, so no im2col matrix is built. bias (out_c values) may be NULL.
+ * out receives the INT32 result and may be NULL; with rq, q receives the
+ * INT8 result of the hardware requantization (bit-exact with
+ * requant_i32_to_i8).
+ *
+ * If the hardware cannot gather this layer (no im2col mode, or a size
+ * beyond its registers or buffers) the CPU builds the patch matrix in col
+ * (im2col_rows(p) * im2col_cols(p) bytes) and the GEMM runs as
+ * gemm_i8_accel_dma. col may be NULL; the call then returns -1 in that
+ * case and computes nothing. Returns 0 otherwise.
+ */
+int conv2d_i8_accel_dma(const conv2d_params *p, const int8_t *in, const int8_t *w,
+                        const int32_t *bias, int8_t *col, int32_t *out,
+                        const requant_params *rq, int8_t *q);
 
 #endif /* SA_ACCEL_H */

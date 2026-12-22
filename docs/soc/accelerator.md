@@ -3,23 +3,25 @@
 The 4x4 systolic array core from [`rtl/accel`](../accel/systolic_array.md)
 behind a memory-mapped register block with on-chip buffers, on the data
 bus of the Ibex Simple System, with a DMA engine that moves operands and
-results between the SRAM and the buffers on its own. Benchmark results are
-in [`docs/benchmarks/accel_dma.md`](../benchmarks/accel_dma.md) (and, for
-the first, CPU-copy-only version, [`accel_mmio.md`](../benchmarks/accel_mmio.md)).
+results between the SRAM and the buffers on its own and can build the
+im2col patch rows of a convolution itself. Benchmark results are in
+[`docs/benchmarks/accel_im2col.md`](../benchmarks/accel_im2col.md) (and, for
+the earlier versions, [`accel_dma.md`](../benchmarks/accel_dma.md) and
+[`accel_mmio.md`](../benchmarks/accel_mmio.md)).
 
 ## Pieces
 
 | File | Contents |
 | --- | --- |
 | `rtl/soc/sa_accel.sv` | Bus device and host: registers, W/A/C/Q buffers, sequencer, `sa_core`, `sa_requant`, `sa_dma` |
-| `rtl/soc/sa_dma.sv` | DMA engine: 2D copies between system memory (bus host) and the buffers (local port) |
+| `rtl/soc/sa_dma.sv` | DMA engine: 2D copies between system memory (bus host) and the buffers (local port), and the im2col gather |
 | `rtl/common/pp_ram.sv` | Ping-pong buffer: two halves, each a simple dual-port RAM, owned by the sequencer or by the bus/DMA side |
 | `rtl/common/sdp_ram.sv` | Generic simple dual-port RAM with byte enables (infers block RAM) |
 | `rtl/soc/soc_top.sv` | Ibex Simple System with `sa_accel` as a fourth bus device and a second bus host |
 | `rtl/project418_rtl.core` | FuseSoC core listing the project RTL |
 | `sim/accel/` | Verilator testbench: the C driver against `sa_accel` alone, with a memory model for the DMA engine |
 | `sim/soc/` | FuseSoC core and C++ main for the full SoC in Verilator |
-| `sw/driver/` | C driver: `gemm_tile_accel`, `gemm_i8_accel`, `gemm_i8_accel_dma`, DMA calls |
+| `sw/driver/` | C driver: `gemm_tile_accel`, `gemm_i8_accel`, `gemm_i8_accel_dma`, `conv2d_i8_accel_dma`, DMA calls |
 | `sw/apps/bench_accel/` | Benchmark on Ibex, same cases as `bench_cpu` |
 
 ## SoC
@@ -72,12 +74,14 @@ buffers are 2 kB (W), 16 kB (A), 8 kB (C) and 2 kB (Q).
 ## Register map
 
 Base `0x0004_0000`, 64 kB window. ID `0x5341_0002` (the first version was
-`0x5341_0001`).
+`0x5341_0001`). The im2col mode only added registers and bits, so the ID
+is unchanged and older software runs as before; `INFO.IM2COL` says whether
+the mode is there.
 
 | Offset | Name | Access | Contents |
 | --- | --- | --- | --- |
 | `0x000` | `ID` | RO | `0x5341_0002` |
-| `0x004` | `INFO` | RO | `[7:0]` N, `[31:16]` DEPTH (C and Q rows) |
+| `0x004` | `INFO` | RO | `[7:0]` N, `[8]` IM2COL (the DMA engine has the im2col mode), `[31:16]` DEPTH (C and Q rows) |
 | `0x008` | `CTRL` | RW | `[0]` START (write 1 to start, reads 0), `[1]` RQ, `[2]` ACC_ZERO |
 | `0x00C` | `STATUS` | RO | `[0]` BUSY, `[1]` DONE, `[2]` ERR, `[8]` DMA_BUSY, `[9]` DMA_DONE, `[10]` DMA_ERR |
 | `0x010` | `ROWS` | RW | rows per run, 0 to DEPTH (larger values are clamped) |
@@ -94,13 +98,19 @@ Base `0x0004_0000`, 64 kB window. ID `0x5341_0002` (the first version was
 | `0x03C` | `C_BASE` | RW | `[15:0]` C and Q row of row 0 |
 | `0x040` | `IRQ_EN` | RW | `[0]` DONE drives the interrupt, `[1]` DMA_DONE drives it |
 | `0x044` | `BUSY_CYC` | RW | cycles any run was in progress; a write clears it |
-| `0x050` | `DMA_CTRL` | RW | `[0]` START (write 1, reads 0), `[1]` DIR: 0 memory to accelerator, 1 accelerator to memory |
+| `0x050` | `DMA_CTRL` | RW | `[0]` START (write 1, reads 0), `[1]` DIR: 0 memory to accelerator, 1 accelerator to memory, `[2]` IM2COL: gather patch rows (DIR 0 only) |
 | `0x054` | `DMA_EXT` | RW | system memory byte address of the first row |
 | `0x058` | `DMA_LOC` | RW | `[15:0]` offset of the first row in this window (word aligned) |
 | `0x05C` | `DMA_BYTES` | RW | `[15:0]` bytes per row |
 | `0x060` | `DMA_ROWS` | RW | `[15:0]` rows |
 | `0x064` | `DMA_EXT_STRIDE` | RW | bytes between rows in memory (0 repeats a row) |
 | `0x068` | `DMA_LOC_STRIDE` | RW | `[15:0]` bytes between local rows (word aligned) |
+| `0x06C` | `IM_SIZE` | RW | im2col input: `[15:0]` width, `[31:16]` height (pixels) |
+| `0x070` | `IM_CHAN` | RW | `[15:0]` input channels |
+| `0x074` | `IM_KERNEL` | RW | `[7:0]` k_w, `[15:8]` k_h, `[23:16]` stride_w, `[31:24]` stride_h |
+| `0x078` | `IM_PAD` | RW | `[7:0]` pad_w, `[15:8]` pad_h (zero rows/columns on each side) |
+| `0x07C` | `IM_OUT_W` | RW | `[15:0]` output width (output pixels per row) |
+| `0x080` | `IM_START` | RW | `[15:0]` ox, `[31:16]` oy of the first patch row |
 | `0x0400` | `W` | RW | weight rows; row r (K index r % N of tile r / N) at `0x0400 + r * A_STRIDE * 4` |
 | `0x2000` | `Q` | RW | INT8 results; row i at `0x2000 + i * A_STRIDE * 4` |
 | `0x4000` | `A` | RW | activations; unit u at `0x4000 + u * A_STRIDE * 4` |
@@ -196,10 +206,63 @@ registers, or a half the running sequencer owns) or a misaligned
 parameter ends the transfer with DMA_ERR set; DMA_DONE is set at the end
 either way. Both are cleared by the next DMA START.
 
+## im2col gather (`DMA_CTRL.IM2COL`)
+
+With `IM2COL` set, a DMA transfer does not copy rows: it builds `DMA_ROWS`
+rows of the im2col patch matrix of an INT8 HWC tensor at `DMA_EXT`, in
+the layout of `im2col_hwc_i8` (`sw/lib/conv.h`), straight into the
+buffers. Local row r, at `DMA_LOC + r * DMA_LOC_STRIDE`, is the receptive
+field of the r-th output pixel counted from `IM_START` in row-major order
+(`IM_OUT_W` pixels per output row): for ky < k_h, kx < k_w, c < C, byte
+(ky * k_w + kx) * C + c of the row is
+
+```
+in[(iy * W + ix) * C + c],  iy = oy * stride_h - pad_h + ky,  ix = ox * stride_w - pad_w + kx
+```
+
+or 0 where (iy, ix) is outside the input. A row is k_h * k_w * C bytes, at
+most 65535; `DMA_BYTES` and `DMA_EXT_STRIDE` are not used. The bytes of a
+row's last word past its end are written as zero. Output height is not a
+register: the engine just walks `DMA_ROWS` pixels.
+
+How it works: for one output pixel and one kernel row, the k_w * C bytes
+of the window are contiguous in the input (one run of input row iy),
+except where the window hangs over the left or right edge. So the engine
+walks the window a kernel row at a time and splits each one into up to
+three parts: zeros for the left padding, the valid bytes, zeros for the
+right padding (all zeros if iy is in the padding). It reads only the
+aligned words that cover the valid bytes, makes zero chunks itself
+without a bus cycle, and a byte packer joins the chunks into local words
+at any byte alignment, so in_c = 3 layers (K = 27, rows and runs not word
+aligned) need nothing special. Moving to the next pixel adds
+stride_w * C to the window's x offset, or wraps to the next output row;
+the window is tracked as a byte offset and an address, so there is no
+multiplier in the walk. At the start the engine spends 10 cycles deriving
+these byte counts and the start position from the registers with one
+shared multiplier.
+
+Throughput: one chunk (up to 4 bytes) per cycle on the reading side, one
+word per cycle into the buffers. A kernel row of k_w * C bytes takes about
+ceil(k_w * C / 4) + 1 chunks, so a 3x3 window over C = 3 (27 bytes, 7
+words) takes about 10 cycles and over C = 16 (144 bytes) about 39, with
+the bus to itself. For each output pixel each input byte is read k_h * k_w
+/ (stride_h * stride_w) times on average, which costs far less than the
+array spends on the row: a patch row is reused for every block of N
+output channels, ceil(K / N) cycles each.
+
+Errors (DMA_ERR, nothing more written): `DIR` = 1, a misaligned
+`DMA_LOC` or `DMA_LOC_STRIDE`, `IM_OUT_W` = 0, a start ox of `IM_OUT_W` or
+more, a row over 65535 bytes, local rows past the 64 kB window, and, as
+for copies, a bus error or a refused local address. `DMA_ROWS` = 0 or a
+row of 0 bytes (C = 0, k_h = 0 or k_w = 0) finishes at once without error.
+The `IM_*` registers, like the other DMA registers, cannot be written while
+a transfer is going.
+
 ## Driver (`sw/driver`)
 
 `sa_accel.h` has the register map, single DMA transfers
-(`sa_dma_to_accel`, `sa_dma_from_accel`) and three ways to run a GEMM.
+(`sa_dma_to_accel`, `sa_dma_from_accel`, `sa_dma_im2col`), three ways to
+run a GEMM and one to run a whole convolution layer.
 
 **`gemm_tile_accel`** is a `gemm_tile_fn`, so it drops into the existing
 library code with nothing else changed:
@@ -241,6 +304,23 @@ spins on the accelerator's bit in `mip` (a CSR read) instead of reading
 `STATUS` over the bus, which would take bus cycles away from the DMA engine.
 The interrupt stays disabled in `mie` and is never taken.
 
+**`conv2d_i8_accel_dma`** runs a whole convolution layer, bias and
+requantization included, without im2col on the CPU:
+
+```c
+conv2d_i8_accel_dma(&params, in, w, bias, NULL, out, &rq, q);
+```
+
+It is `gemm_i8_accel_dma` with M = out_h * out_w, K = k_h * k_w * in_c and
+the HWIO weights as B, except that each chunk's A rows come from
+`sa_dma_im2col` (an im2col transfer for output pixels r0 .. r0 + R - 1)
+instead of a copy of a patch matrix. The chunk is still gathered once and
+reused for every block of N output channels, and the gather for chunk
+c + 1 runs while chunk c computes. If the layer does not fit the hardware
+(no im2col mode, a size beyond its registers, or K too large for the
+weight buffer) it builds the patch matrix in the `col` argument on the CPU
+and calls `gemm_i8_accel_dma`; with `col` NULL it returns -1 instead.
+
 `gemm_i8_accel_dma` falls back to `gemm_i8_accel` when ceil(K / N) is more
 than half the weight tiles (K > 256 at N = 4) or when ACCEL_DIM is not a
 multiple of 4. The INT8 output goes out by DMA when `q` and `ldq` are word
@@ -275,8 +355,17 @@ reads the buffer sizes and sets the run registers to their defaults.
   library, and `gemm_i8_accel` and `gemm_i8_accel_dma` (bias, unaligned
   rows, K = 0, INT32 and INT8 outputs, the fallback) against `gemm_i8_i32`
   plus `requant_i32_to_i8`.
-- **`sw/apps/bench_accel`** on the full SoC: every result of the benchmark
-  matches the CPU-only reference hashes (see the benchmark page).
+  The im2col mode: transfers against `im2col_hwc_i8` for 240 random layer
+  shapes (in_c = 3 every third one, kernels 1 to 5 wide and high, strides
+  1 to 3, padding 0 to 3, windows wider than the input or entirely in the
+  padding), random start pixels, input addresses at every byte alignment,
+  with and without refused bus cycles, plus the benchmark layers; every
+  error case; and `conv2d_i8_accel_dma` (bias, INT32 and INT8 outputs, the
+  CPU fallback) against `conv2d_direct_i8_i32` plus `requant_i32_to_i8` on
+  100 random layers and the benchmark layers.
+- **`sw/apps/bench_accel`** on the full SoC: every result of the benchmark,
+  including the patch matrix gathered by the DMA engine, matches the
+  CPU-only reference hashes (see the benchmark page).
 
 ```sh
 make -C sim/accel                   # N = 4, DEPTH = 256
@@ -285,10 +374,16 @@ make -C sim/accel N=8 DEPTH=8
 
 ## Known limits and next steps
 
-- **im2col is on the CPU.** With the GEMM this fast, im2col is now most of
-  a convolution layer's time (see the benchmark page). Generating the patch
-  rows in the DMA engine (a 3D gather over the HWC input) is the next big
-  step.
+- **im2col is in the DMA engine**, but each patch row is gathered from
+  memory, so an input byte crosses the bus up to k_h * k_w / stride^2
+  times (9 times for a 3x3 stride-1 layer). That is hidden behind the
+  array for the benchmark layers; for wide 1x1 or very shallow layers the
+  gather could become the limit. Caching a few input rows on chip (a line
+  buffer) would read each byte once.
+- **Deep layers fall back to the CPU im2col.** `conv2d_i8_accel_dma`
+  gathers in hardware only when K fits half the weight tiles (K <= 256 at
+  N = 4, for example 3x3 with up to 28 input channels); deeper layers would
+  need the driver to split K over several runs.
 - **One DMA channel, driven by the CPU.** The driver issues the transfers
   one at a time and waits for each, which costs a few hundred CPU cycles per
   run. A small descriptor queue, or a sequencer that steps through the

@@ -20,6 +20,14 @@
  *                  overlap with the array working
  *   dmarq          gemm_i8_accel_dma with hardware requantization (INT8
  *                  result only)
+ *   gather         (convolutions) the DMA engine's im2col mode alone: the
+ *                  whole patch matrix gathered into the A buffer, a half
+ *                  at a time; only the transfers are timed, and the rows
+ *                  read back must hash to the CPU im2col
+ *   hw             conv2d_i8_accel_dma, the whole layer with the patch rows
+ *                  gathered by the DMA engine (no im2col on the CPU)
+ *   hwrq           conv2d_i8_accel_dma with hardware requantization (INT8
+ *                  result only)
  *
  * Output, one line per measurement:
  *   BENCH <kind> <name> <phase> cycles=<n> instret=<n> macs=<n> hash=<hex>
@@ -316,6 +324,40 @@ static void bench_gemm(const gemm_case *gc)
         mismatch(gc->name, "gemm_i8_accel_dma requantization differs from requant_i32_to_i8");
 }
 
+/*
+ * The patch matrix gathered by the DMA engine alone, a half of A at a time,
+ * timing only the transfers, then read back (untimed) into buf_col: it
+ * must hash to the CPU im2col.
+ */
+static void bench_gather(const conv_case *cc, size_t rows, size_t k, uint32_t h_col)
+{
+    size_t kt = (k + ACCEL_DIM - 1) / ACCEL_DIM, chunk, r0, n, i, w, t;
+    size_t row_bytes = kt * SA_A_STRIDE * 4u;
+    sample total = {0, 0}, s;
+    uint32_t h;
+
+    chunk = (SA_RD(SA_REG_INFO2) & 0xffffu) / 2 / kt;
+    for (r0 = 0; r0 < rows; r0 += n) {
+        n = rows - r0 < chunk ? rows - r0 : chunk;
+        s = sample_now();
+        if (sa_dma_im2col(SA_A_ADDR(0, 0), row_bytes, &cc->p, buf_in, r0, n) != 0)
+            mismatch(cc->name, "im2col transfer failed");
+        s = sample_since(s);
+        total.cycles += s.cycles;
+        total.instret += s.instret;
+        for (i = 0; i < n; i++)
+            for (w = 0; w < (k + 3) / 4; w++) {
+                uint32_t word = SA_RD(SA_A_ADDR(i * kt, 0) + 4u * (uint32_t)w);
+                for (t = 0; t < 4 && 4 * w + t < k; t++)
+                    buf_col[(r0 + i) * k + 4 * w + t] = (int8_t)(uint8_t)(word >> (8u * t));
+            }
+    }
+    h = hash_bytes(buf_col, rows * k);
+    report("conv", cc->name, "gather", total, 0, h);
+    if (h != h_col)
+        mismatch(cc->name, "im2col gathered by the DMA engine differs from the CPU");
+}
+
 static void bench_conv(const conv_case *cc)
 {
     const conv2d_params *p = &cc->p;
@@ -407,6 +449,30 @@ static void bench_conv(const conv_case *cc)
     report("conv", cc->name, "dmarq", s, macs, h);
     if (h != h_rq)
         mismatch(cc->name, "gemm_i8_accel_dma requantization differs from requant_i32_to_i8");
+
+    bench_gather(cc, rows, k, h_col);
+
+    clear_i32(buf_out, out_n);
+    busy_start();
+    s = sample_now();
+    conv2d_i8_accel_dma(p, buf_in, buf_w, NULL, NULL, buf_out, NULL, NULL);
+    s = sample_since(s);
+    busy_stop();
+    h = hash_bytes(buf_out, out_n * sizeof(int32_t));
+    report("conv", cc->name, "hw", s, macs, h);
+    if (h != h_out)
+        mismatch(cc->name, "conv2d_i8_accel_dma differs from the CPU");
+
+    clear_q(out_n);
+    busy_start();
+    s = sample_now();
+    conv2d_i8_accel_dma(p, buf_in, buf_w, NULL, NULL, NULL, &rq_params, buf_q);
+    s = sample_since(s);
+    busy_stop();
+    h = hash_bytes(buf_q, out_n);
+    report("conv", cc->name, "hwrq", s, macs, h);
+    if (h != h_rq)
+        mismatch(cc->name, "conv2d_i8_accel_dma requantization differs from requant_i32_to_i8");
 }
 
 int main(void)
