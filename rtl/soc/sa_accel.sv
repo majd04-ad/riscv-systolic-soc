@@ -25,13 +25,16 @@
 // halves (pp_ram); during a run the sequencer owns the halves that hold
 // W_BASE, A_BASE and C_BASE (C and Q together) and the bus and the DMA
 // engine can use the other halves, so the next operands load and the last
-// results drain while the array computes. irq_o signals the end of a run
-// or of a DMA transfer.
+// results drain while the array computes. The DMA engine can also build
+// im2col patch rows of an HWC tensor straight into A (DMA_CTRL.IM2COL and
+// the IM_* registers), so a convolution needs no im2col pass on the CPU.
+// irq_o signals the end of a run or of a DMA transfer.
 //
 // Address map (offsets in a 64 kB window; see docs/soc/accelerator.md):
 //
 //   0x0000 ID         RO  0x5341_0002
-//   0x0004 INFO       RO  [7:0] N, [31:16] DEPTH (rows of C and Q)
+//   0x0004 INFO       RO  [7:0] N, [8] IM2COL (DMA im2col mode present),
+//                         [31:16] DEPTH (rows of C and Q)
 //   0x0008 CTRL       RW  [0] START (write 1, reads 0), [1] RQ, [2] ACC_ZERO
 //   0x000C STATUS     RO  [0] BUSY, [1] DONE, [2] ERR (last START refused),
 //                         [8] DMA_BUSY, [9] DMA_DONE, [10] DMA_ERR
@@ -49,13 +52,20 @@
 //   0x003C C_BASE     RW  [15:0] C and Q row of row 0
 //   0x0040 IRQ_EN     RW  [0] run DONE, [1] DMA_DONE
 //   0x0044 BUSY_CYC   RW  cycles any run was in progress; a write clears it
-//   0x0050 DMA_CTRL   RW  [0] START (write 1, reads 0), [1] DIR (1: to memory)
+//   0x0050 DMA_CTRL   RW  [0] START (write 1, reads 0), [1] DIR (1: to memory),
+//                         [2] IM2COL (gather im2col patch rows, DIR 0 only)
 //   0x0054 DMA_EXT    RW  system memory byte address of row 0
 //   0x0058 DMA_LOC    RW  [15:0] local offset of row 0 (in this window)
 //   0x005C DMA_BYTES  RW  [15:0] bytes per row
 //   0x0060 DMA_ROWS   RW  [15:0] rows
 //   0x0064 DMA_EXT_STRIDE RW bytes between rows in memory
 //   0x0068 DMA_LOC_STRIDE RW [15:0] bytes between local rows
+//   0x006C IM_SIZE    RW  [15:0] input width, [31:16] input height (pixels)
+//   0x0070 IM_CHAN    RW  [15:0] input channels
+//   0x0074 IM_KERNEL  RW  [7:0] k_w, [15:8] k_h, [23:16] stride_w, [31:24] stride_h
+//   0x0078 IM_PAD     RW  [7:0] pad_w, [15:8] pad_h
+//   0x007C IM_OUT_W   RW  [15:0] output width (pixels per output row)
+//   0x0080 IM_START   RW  [15:0] ox, [31:16] oy of the first patch row
 //   0x0400 W          RW  weight rows: row r (tile r / N, K index r % N)
 //                         at 0x0400 + r * A_STRIDE * 4
 //   0x2000 Q          RW  INT8 results, row i at 0x2000 + i * A_STRIDE * 4
@@ -158,6 +168,12 @@ module sa_accel #(
   localparam logic [7:0] REG_DMA_ROWS   = 8'h18;
   localparam logic [7:0] REG_DMA_EXT_ST = 8'h19;
   localparam logic [7:0] REG_DMA_LOC_ST = 8'h1A;
+  localparam logic [7:0] REG_IM_SIZE    = 8'h1B;
+  localparam logic [7:0] REG_IM_CHAN    = 8'h1C;
+  localparam logic [7:0] REG_IM_KERNEL  = 8'h1D;
+  localparam logic [7:0] REG_IM_PAD     = 8'h1E;
+  localparam logic [7:0] REG_IM_OUT_W   = 8'h1F;
+  localparam logic [7:0] REG_IM_START   = 8'h20;
 
   // ---------------------------------------------------------------------
   // Address decode, shared by the bus port and the DMA engine
@@ -180,7 +196,7 @@ module sa_accel #(
   } dec_t;
 
   function automatic logic reg_mapped(logic [7:0] idx);
-    return (idx <= REG_BUSY_CYC) || (idx >= REG_DMA_CTRL && idx <= REG_DMA_LOC_ST);
+    return (idx <= REG_BUSY_CYC) || (idx >= REG_DMA_CTRL && idx <= REG_IM_START);
   endfunction
 
   /* verilator lint_off UNUSEDSIGNAL */
@@ -255,7 +271,9 @@ module sa_accel #(
   logic [31:0]        cycles_q, busy_cyc_q;
   logic [15:0]        k_q, a_base_q, a_rstride_q, w_base_q, c_base_q;
   logic [1:0]         irq_en_q;
-  logic               dma_dir_q;
+  logic               dma_dir_q, dma_im_q;
+  logic [31:0]        im_size_q, im_kernel_q, im_start_q;
+  logic [15:0]        im_chan_q, im_pad_q, im_out_w_q;
   logic [31:0]        dma_ext_q, dma_ext_st_q;
   logic [15:0]        dma_loc_q, dma_bytes_q, dma_rows_q, dma_loc_st_q;
   logic               dma_busy, dma_done, dma_err;
@@ -284,7 +302,7 @@ module sa_accel #(
 
   assign run_reg = (reg_idx >= REG_CTRL && reg_idx <= REG_RQ_RELU) ||
                    (reg_idx >= REG_K && reg_idx <= REG_C_BASE);
-  assign dma_reg = (reg_idx >= REG_DMA_CTRL && reg_idx <= REG_DMA_LOC_ST);
+  assign dma_reg = (reg_idx >= REG_DMA_CTRL && reg_idx <= REG_IM_START);
 
   // Unmapped addresses, accesses to halves the run owns, and writes to
   // registers of a busy run or DMA transfer fail.
@@ -323,6 +341,13 @@ module sa_accel #(
       c_base_q        <= '0;
       irq_en_q        <= '0;
       dma_dir_q       <= 1'b0;
+      dma_im_q        <= 1'b0;
+      im_size_q       <= '0;
+      im_chan_q       <= '0;
+      im_kernel_q     <= '0;
+      im_pad_q        <= '0;
+      im_out_w_q      <= '0;
+      im_start_q      <= '0;
       dma_ext_q       <= '0;
       dma_loc_q       <= '0;
       dma_bytes_q     <= '0;
@@ -352,13 +377,24 @@ module sa_accel #(
         REG_W_BASE:     w_base_q     <= 16'(merge_be(32'(w_base_q), wdata_i, be_i));
         REG_C_BASE:     c_base_q     <= 16'(merge_be(32'(c_base_q), wdata_i, be_i));
         REG_IRQ_EN:     if (be_i[0]) irq_en_q <= wdata_i[1:0];
-        REG_DMA_CTRL:   if (be_i[0]) dma_dir_q <= wdata_i[1];
+        REG_DMA_CTRL: begin
+          if (be_i[0]) begin
+            dma_dir_q <= wdata_i[1];
+            dma_im_q  <= wdata_i[2];
+          end
+        end
         REG_DMA_EXT:    dma_ext_q    <= merge_be(dma_ext_q, wdata_i, be_i);
         REG_DMA_LOC:    dma_loc_q    <= 16'(merge_be(32'(dma_loc_q), wdata_i, be_i));
         REG_DMA_BYTES:  dma_bytes_q  <= 16'(merge_be(32'(dma_bytes_q), wdata_i, be_i));
         REG_DMA_ROWS:   dma_rows_q   <= 16'(merge_be(32'(dma_rows_q), wdata_i, be_i));
         REG_DMA_EXT_ST: dma_ext_st_q <= merge_be(dma_ext_st_q, wdata_i, be_i);
         REG_DMA_LOC_ST: dma_loc_st_q <= 16'(merge_be(32'(dma_loc_st_q), wdata_i, be_i));
+        REG_IM_SIZE:    im_size_q    <= merge_be(im_size_q, wdata_i, be_i);
+        REG_IM_CHAN:    im_chan_q    <= 16'(merge_be(32'(im_chan_q), wdata_i, be_i));
+        REG_IM_KERNEL:  im_kernel_q  <= merge_be(im_kernel_q, wdata_i, be_i);
+        REG_IM_PAD:     im_pad_q     <= 16'(merge_be(32'(im_pad_q), wdata_i, be_i));
+        REG_IM_OUT_W:   im_out_w_q   <= 16'(merge_be(32'(im_out_w_q), wdata_i, be_i));
+        REG_IM_START:   im_start_q   <= merge_be(im_start_q, wdata_i, be_i);
         default: ;
       endcase
     end
@@ -592,12 +628,25 @@ module sa_accel #(
     .rst_ni,
     .start_i      (dma_start),
     .dir_i        (wdata_i[1]),
+    .im2col_i     (wdata_i[2]),
     .ext_i        (dma_ext_q),
     .loc_i        (dma_loc_q),
     .bytes_i      (dma_bytes_q),
     .rows_i       (dma_rows_q),
     .ext_stride_i (dma_ext_st_q),
     .loc_stride_i (dma_loc_st_q),
+    .im_in_h_i    (im_size_q[31:16]),
+    .im_in_w_i    (im_size_q[15:0]),
+    .im_in_c_i    (im_chan_q),
+    .im_k_h_i     (im_kernel_q[15:8]),
+    .im_k_w_i     (im_kernel_q[7:0]),
+    .im_stride_h_i(im_kernel_q[31:24]),
+    .im_stride_w_i(im_kernel_q[23:16]),
+    .im_pad_h_i   (im_pad_q[15:8]),
+    .im_pad_w_i   (im_pad_q[7:0]),
+    .im_out_w_i   (im_out_w_q),
+    .im_ox0_i     (im_start_q[15:0]),
+    .im_oy0_i     (im_start_q[31:16]),
     .busy_o       (dma_busy),
     .done_o       (dma_done),
     .err_o        (dma_err),
@@ -882,7 +931,7 @@ module sa_accel #(
   always_comb begin
     unique case (reg_idx)
       REG_ID:         reg_rdata = ID;
-      REG_INFO:       reg_rdata = {16'(DEPTH), 8'h00, 8'(N)};
+      REG_INFO:       reg_rdata = {16'(DEPTH), 7'h00, 1'b1, 8'(N)};
       REG_CTRL:       reg_rdata = {29'b0, mode_acc_zero_q, mode_rq_q, 1'b0};
       REG_STATUS:     reg_rdata = {21'b0, dma_err, dma_done, dma_busy,
                                    5'b0, err_q, done_q, busy};
@@ -900,13 +949,19 @@ module sa_accel #(
       REG_C_BASE:     reg_rdata = 32'(c_base_q);
       REG_IRQ_EN:     reg_rdata = 32'(irq_en_q);
       REG_BUSY_CYC:   reg_rdata = busy_cyc_q;
-      REG_DMA_CTRL:   reg_rdata = {30'b0, dma_dir_q, 1'b0};
+      REG_DMA_CTRL:   reg_rdata = {29'b0, dma_im_q, dma_dir_q, 1'b0};
       REG_DMA_EXT:    reg_rdata = dma_ext_q;
       REG_DMA_LOC:    reg_rdata = 32'(dma_loc_q);
       REG_DMA_BYTES:  reg_rdata = 32'(dma_bytes_q);
       REG_DMA_ROWS:   reg_rdata = 32'(dma_rows_q);
       REG_DMA_EXT_ST: reg_rdata = dma_ext_st_q;
       REG_DMA_LOC_ST: reg_rdata = 32'(dma_loc_st_q);
+      REG_IM_SIZE:    reg_rdata = im_size_q;
+      REG_IM_CHAN:    reg_rdata = 32'(im_chan_q);
+      REG_IM_KERNEL:  reg_rdata = im_kernel_q;
+      REG_IM_PAD:     reg_rdata = 32'(im_pad_q);
+      REG_IM_OUT_W:   reg_rdata = 32'(im_out_w_q);
+      REG_IM_START:   reg_rdata = im_start_q;
       default:        reg_rdata = '0;
     endcase
   end

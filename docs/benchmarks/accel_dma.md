@@ -101,6 +101,8 @@ python3 sw/apps/bench_accel/compare.py \
     --prev docs/benchmarks/accel_mmio_small.txt
 ```
 
-Use `maxperf` for the other configuration. Raw logs:
+Use `maxperf` for the other configuration. (compare.py has since gained
+the im2col columns, so its layer table now looks like the one in
+[`accel_im2col.md`](accel_im2col.md).) Raw logs:
 [`accel_dma_small.txt`](accel_dma_small.txt),
 [`accel_dma_maxperf.txt`](accel_dma_maxperf.txt).

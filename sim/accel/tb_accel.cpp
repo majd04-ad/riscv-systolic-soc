@@ -22,6 +22,10 @@
 //     against gemm_i8_i32 and conv2d_direct_i8_i32
 //   * gemm_i8_accel and gemm_i8_accel_dma (bias, hardware requantization,
 //     unaligned rows) against gemm_i8_i32 + bias + requant_i32_to_i8
+//   * im2col transfers (DMA_CTRL.IM2COL) against im2col_hwc_i8 for random
+//     layer shapes, start pixels and input alignments, and their errors
+//   * conv2d_i8_accel_dma against conv2d_direct_i8_i32 + bias +
+//     requant_i32_to_i8, including the benchmark layers and the fallback
 //
 //   ./Vsa_accel [seed]
 
@@ -262,6 +266,8 @@ void test_regs() {
     v = sa_mmio_read(SA_REG_INFO);
     CHECK((v & 0xff) == static_cast<uint32_t>(N), "INFO.N = %u", v & 0xff);
     CHECK((v >> 16) == hw_depth, "INFO.DEPTH = %u", v >> 16);
+    CHECK(v & SA_INFO_IM2COL, "INFO.IM2COL");
+    CHECK(sa_accel_has_im2col(), "driver sees the im2col mode");
     CHECK(depth == std::min(hw_depth, a_depth) / 2, "driver depth %zu", depth);
     CHECK(sa_mmio_read(SA_REG_STATUS) == 0, "STATUS after reset");
     CHECK(sa_mmio_read(SA_REG_K) == static_cast<uint32_t>(N), "K resets to N");
@@ -270,7 +276,8 @@ void test_regs() {
     // New registers read back (16-bit fields keep their low half).
     const uint32_t rw16[] = {SA_REG_K, SA_REG_A_BASE, SA_REG_A_RSTRIDE, SA_REG_W_BASE,
                              SA_REG_C_BASE, SA_REG_DMA_LOC, SA_REG_DMA_BYTES, SA_REG_DMA_ROWS,
-                             SA_REG_DMA_LOC_STRIDE};
+                             SA_REG_DMA_LOC_STRIDE, SA_REG_IM_CHAN, SA_REG_IM_PAD,
+                             SA_REG_IM_OUT_W};
     for (uint32_t r : rw16) {
         uint32_t old = sa_mmio_read(r);
         sa_mmio_write(r, 0xabcd1234);
@@ -281,10 +288,17 @@ void test_regs() {
     CHECK(sa_mmio_read(SA_REG_DMA_EXT) == 0xdeadbeef, "DMA_EXT");
     sa_mmio_write(SA_REG_DMA_EXT_STRIDE, 0x12345678);
     CHECK(sa_mmio_read(SA_REG_DMA_EXT_STRIDE) == 0x12345678, "DMA_EXT_STRIDE");
+    for (uint32_t r : {SA_REG_IM_SIZE, SA_REG_IM_KERNEL, SA_REG_IM_START}) {
+        sa_mmio_write(r, 0x89abcdef);
+        CHECK(sa_mmio_read(r) == 0x89abcdef, "register 0x%03x", r);
+        sa_mmio_write(r, 0);
+    }
     sa_mmio_write(SA_REG_DMA_EXT, 0);
     sa_mmio_write(SA_REG_DMA_EXT_STRIDE, 0);
     sa_mmio_write(SA_REG_DMA_CTRL, SA_DMA_TO_MEM);
     CHECK(sa_mmio_read(SA_REG_DMA_CTRL) == SA_DMA_TO_MEM, "DMA_CTRL.DIR");
+    sa_mmio_write(SA_REG_DMA_CTRL, SA_DMA_IM2COL);
+    CHECK(sa_mmio_read(SA_REG_DMA_CTRL) == SA_DMA_IM2COL, "DMA_CTRL.IM2COL");
     sa_mmio_write(SA_REG_DMA_CTRL, 0);
     sa_mmio_write(SA_REG_IRQ_EN, 0xff);
     CHECK(sa_mmio_read(SA_REG_IRQ_EN) == 3, "IRQ_EN");
@@ -348,7 +362,7 @@ void test_regs() {
     expect_errors = true;
     CHECK(bus(0x0048, false, 0xf, 0, nullptr), "read in the register gap");
     CHECK(bus(0x0048, true, 0xf, 0, nullptr), "write in the register gap");
-    CHECK(bus(0x006C, false, 0xf, 0, nullptr), "read past the last register");
+    CHECK(bus(0x0084, false, 0xf, 0, nullptr), "read past the last register");
     CHECK(bus(0x03FC, true, 0xf, 0, nullptr), "write past the last register");
     if (SA_W_ADDR(w_rows, 0) < SA_Q_OFF)
         CHECK(bus(SA_W_ADDR(w_rows, 0), false, 0xf, 0, nullptr), "W row W_TILES * N");
@@ -957,6 +971,217 @@ void test_convs() {
         test_conv(p, gemm_tile_accel);
 }
 
+// ---------------------------------------------------------------------------
+// im2col in the DMA engine
+// ---------------------------------------------------------------------------
+
+conv2d_params random_layer(uint32_t max_hw, uint32_t max_c) {
+    conv2d_params p;
+    do {
+        p.in_h = rnd_range(1, max_hw);
+        p.in_w = rnd_range(1, max_hw);
+        p.in_c = rnd_range(1, max_c);
+        p.out_c = rnd_range(1, 3 * N + 2);
+        p.k_h = rnd_range(1, 5);
+        p.k_w = rnd_range(1, 5);
+        p.stride_h = rnd_range(1, 3);
+        p.stride_w = rnd_range(1, 3);
+        p.pad_h = rnd_range(0, 3);
+        p.pad_w = rnd_range(0, 3);
+    } while (im2col_rows(&p) == 0);
+    return p;
+}
+
+// Gather rows [first, first + rows) of the patch matrix into A and compare
+// them, byte for byte, with im2col_hwc_i8; the bytes of the last word past
+// the row must be zero.
+void run_im2col(const conv2d_params& p, size_t first, size_t rows, size_t in_off,
+                uint32_t unit0, size_t unit_stride) {
+    size_t in_n = p.in_h * p.in_w * p.in_c, k = im2col_cols(&p), words = (k + 3) / 4;
+    int8_t* in = mem_alloc<int8_t>(in_n + 8) + in_off;
+    std::vector<int8_t> col(im2col_rows(&p) * k);
+    fill(in, in_n);
+    im2col_hwc_i8(&p, in, col.data());
+
+    uint32_t loc = SA_A_ADDR(unit0, 0), loc_stride = static_cast<uint32_t>(unit_stride * SA_A_STRIDE * 4);
+    int rc = sa_dma_im2col(loc, loc_stride, &p, in, first, rows);
+    CHECK(rc == 0, "im2col transfer failed: %zux%zux%zu k %zux%zu s %zu,%zu p %zu,%zu", p.in_h,
+          p.in_w, p.in_c, p.k_h, p.k_w, p.stride_h, p.stride_w, p.pad_h, p.pad_w);
+    for (size_t r = 0; r < rows; r++)
+        for (size_t w = 0; w < words; w++) {
+            uint32_t got = sa_mmio_read(loc + static_cast<uint32_t>(r * loc_stride + 4 * w));
+            uint32_t want = pack(&col[(first + r) * k], 4 * w, k);
+            if (got != want) {
+                CHECK(got == want, "im2col %zux%zux%zu k %zux%zu s %zu,%zu p %zu,%zu in+%zu: "
+                      "row %zu (pixel %zu) word %zu = 0x%08x, want 0x%08x", p.in_h, p.in_w,
+                      p.in_c, p.k_h, p.k_w, p.stride_h, p.stride_w, p.pad_h, p.pad_w, in_off, r,
+                      first + r, w, got, want);
+                return;
+            }
+        }
+    checks++;
+}
+
+void test_im2col() {
+    mem_reset();
+    for (int stall : {0, 30}) {
+        gnt_stall_pct = stall;
+        for (int t = 0; t < 120; t++) {
+            conv2d_params p = random_layer(t < 100 ? 9 : 20, t % 3 == 0 ? 3 : 9);
+            size_t total = im2col_rows(&p), k = im2col_cols(&p);
+            size_t units = (k + N - 1) / N, stride = units + rnd_range(0, 2);
+            size_t max_rows = (a_depth / 2) / stride;
+            if (max_rows == 0)
+                continue;
+            size_t first = rnd() % 3 == 0 ? 0 : rnd() % total;
+            size_t rows = std::min<size_t>(rnd_range(1, static_cast<uint32_t>(total - first)), max_rows);
+            uint32_t unit0 = static_cast<uint32_t>((rnd() & 1) * (a_depth / 2) + rnd_range(0, 3));
+            if (unit0 + rows * stride > (unit0 / (a_depth / 2) + 1) * (a_depth / 2))
+                unit0 -= unit0 % (a_depth / 2);
+            run_im2col(p, first, rows, rnd() % 4, unit0, stride);
+            mem_reset();
+        }
+    }
+    gnt_stall_pct = 0;
+
+    // The benchmark layers, whole and from a pixel in the middle of a row.
+    const conv2d_params layers[] = {
+        {16, 16, 3, 8, 3, 3, 1, 1, 1, 1},  {16, 16, 8, 16, 3, 3, 1, 1, 1, 1},
+        {32, 32, 3, 16, 3, 3, 1, 1, 1, 1}, {8, 8, 16, 32, 3, 3, 1, 1, 1, 1},
+        {16, 16, 16, 32, 3, 3, 2, 2, 1, 1},
+    };
+    for (const auto& p : layers) {
+        size_t units = (im2col_cols(&p) + N - 1) / N;
+        size_t rows = std::min(im2col_rows(&p), (a_depth / 2) / units);
+        run_im2col(p, 0, rows, 1, 0, units);
+        run_im2col(p, im2col_rows(&p) - rows / 2 - 3, rows / 2, 2,
+                   static_cast<uint32_t>(a_depth / 2), units);
+        mem_reset();
+    }
+
+    // Window entirely in the padding, 1x1 kernels, kernels wider than the input.
+    run_im2col({2, 2, 3, 1, 5, 5, 1, 1, 4, 4}, 0, 9, 3, 0, 75 / N + 1);
+    run_im2col({5, 3, 7, 1, 1, 1, 1, 1, 0, 0}, 2, 13, 1, 0, 2);
+    run_im2col({3, 4, 1, 1, 3, 6, 1, 1, 1, 2}, 0, 9, 0, 0, 18 / N + 1);
+    mem_reset();
+
+    // Errors, and transfers that finish at once.
+    {
+        conv2d_params p = {4, 4, 3, 1, 3, 3, 1, 1, 1, 1};
+        int8_t* in = mem_alloc<int8_t>(64);
+        auto start = [&](uint32_t ext, uint32_t loc, uint32_t loc_stride, uint32_t rows,
+                         uint32_t chan, uint32_t kernel, uint32_t out_w, uint32_t first,
+                         uint32_t flags) {
+            sa_mmio_write(SA_REG_DMA_EXT, ext);
+            sa_mmio_write(SA_REG_DMA_LOC, loc);
+            sa_mmio_write(SA_REG_DMA_LOC_STRIDE, loc_stride);
+            sa_mmio_write(SA_REG_DMA_ROWS, rows);
+            sa_mmio_write(SA_REG_IM_SIZE, 4u << 16 | 4u);
+            sa_mmio_write(SA_REG_IM_CHAN, chan);
+            sa_mmio_write(SA_REG_IM_KERNEL, kernel);
+            sa_mmio_write(SA_REG_IM_PAD, 0x0101);
+            sa_mmio_write(SA_REG_IM_OUT_W, out_w);
+            sa_mmio_write(SA_REG_IM_START, first);
+            sa_mmio_write(SA_REG_DMA_CTRL, SA_DMA_START | SA_DMA_IM2COL | flags);
+            wait_idle(SA_STATUS_DMA_BUSY, "im2col");
+            return dma_status();
+        };
+        const uint32_t k3 = 0x01010303u, ext = mem_addr(in);
+        const uint32_t done = SA_STATUS_DMA_DONE, err = SA_STATUS_DMA_DONE | SA_STATUS_DMA_ERR;
+        CHECK(start(ext, SA_A_OFF, 16, 0, 3, k3, 4, 0, 0) == done, "im2col, 0 rows");
+        CHECK(start(ext, SA_A_OFF, 16, 4, 0, k3, 4, 0, 0) == done, "im2col, 0 channels");
+        CHECK(start(ext, SA_A_OFF, 16, 4, 3, k3, 4, 0, 0) == done, "im2col, good");
+        CHECK(start(ext, SA_A_OFF, 16, 4, 3, k3, 4, 0, SA_DMA_TO_MEM) == err, "im2col to memory");
+        CHECK(start(ext, SA_A_OFF + 2, 16, 4, 3, k3, 4, 0, 0) == err, "im2col, unaligned DMA_LOC");
+        CHECK(start(ext, SA_A_OFF, 18, 4, 3, k3, 4, 0, 0) == err, "im2col, unaligned stride");
+        CHECK(start(ext, SA_A_OFF, 16, 4, 3, k3, 0, 0, 0) == err, "im2col, OUT_W = 0");
+        CHECK(start(ext, SA_A_OFF, 16, 4, 3, k3, 4, 4, 0) == err, "im2col, start ox >= OUT_W");
+        CHECK(start(ext, SA_A_OFF, 16, 4, 3, 0x0101ffffu, 4, 0, 0) == err, "im2col, row > 64 kB");
+        CHECK(start(ext, 0xFFE0, 16, 4, 3, k3, 4, 0, 0) == err, "im2col, rows past the window");
+        CHECK(start(0x10, SA_A_OFF, 16, 4, 3, k3, 4, 0, 0) == err, "im2col, memory bus error");
+        CHECK(start(ext, 0x0040, 16, 4, 3, k3, 4, 0, 0) == err, "im2col into the registers");
+        CHECK(sa_mmio_read(SA_REG_ID) == SA_ID_VALUE, "registers intact after im2col errors");
+        // The driver's register cache no longer matches: start from scratch.
+        sa_accel_init();
+        p.k_h = 256;
+        CHECK(sa_dma_im2col(SA_A_OFF, 16, &p, in, 0, 1) == -1, "driver refuses k_h = 256");
+    }
+    mem_reset();
+}
+
+// conv2d_i8_accel_dma on one layer, against the direct convolution.
+void run_conv_dma(const conv2d_params& p, bool use_bias, bool use_rq, bool want_out,
+                  bool give_col = false) {
+    size_t in_n = p.in_h * p.in_w * p.in_c, w_n = im2col_cols(&p) * p.out_c;
+    size_t out_n = im2col_rows(&p) * p.out_c;
+    mem_reset();
+    int8_t* in = mem_alloc<int8_t>(in_n + 4) + rnd() % 4;
+    int8_t* w = mem_alloc<int8_t>(w_n + 4) + rnd() % 2;
+    int32_t* bias = mem_alloc<int32_t>(p.out_c);
+    int32_t* out = mem_alloc<int32_t>(out_n);
+    int8_t* q = mem_alloc<int8_t>(out_n + 4) + (rnd() % 4 == 0 ? 1 : 0);
+    int8_t* col = give_col ? mem_alloc<int8_t>(im2col_rows(&p) * im2col_cols(&p)) : nullptr;
+    std::vector<int32_t> want(out_n);
+    std::vector<int8_t> want_q(out_n, 0x33);
+    requant_params rq;
+
+    fill(in, in_n);
+    fill(w, w_n);
+    for (size_t j = 0; j < p.out_c; j++)
+        bias[j] = static_cast<int32_t>(rnd()) >> rnd_range(8, 31);
+    std::fill(out, out + out_n, 0x77);
+    std::fill(q, q + out_n, 0x33);
+    rq.multiplier = static_cast<int32_t>(rnd() >> 1);
+    rq.shift = rnd_range(20, 40);
+    rq.zero_point = static_cast<int32_t>(rnd_range(0, 40)) - 20;
+    rq.relu = static_cast<int>(rnd() & 1);
+
+    conv2d_direct_i8_i32(&p, in, w, use_bias ? bias : nullptr, want.data());
+    if (use_rq)
+        for (size_t i = 0; i < out_n; i++)
+            want_q[i] = requant_i32_to_i8(want[i], &rq);
+    if (!want_out)
+        std::fill(want.begin(), want.end(), 0x77);
+
+    int rc = conv2d_i8_accel_dma(&p, in, w, use_bias ? bias : nullptr, col,
+                                 want_out ? out : nullptr, use_rq ? &rq : nullptr, q);
+    char what[128];
+    std::snprintf(what, sizeof what, "conv2d_i8_accel_dma %zux%zux%zu c%zu k %zux%zu s %zu,%zu "
+                  "p %zu,%zu", p.in_h, p.in_w, p.in_c, p.out_c, p.k_h, p.k_w, p.stride_h,
+                  p.stride_w, p.pad_h, p.pad_w);
+    CHECK(rc == 0, "%s returned %d", what, rc);
+    check_buf(what, out, want.data(), out_n);
+    check_buf(what, q, want_q.data(), out_n);
+}
+
+void test_conv_dma() {
+    for (int stall : {0, 20}) {
+        gnt_stall_pct = stall;
+        for (int t = 0; t < 50; t++)
+            run_conv_dma(random_layer(t < 40 ? 9 : 24, t % 3 == 0 ? 3 : 9), rnd() & 1, rnd() & 1,
+                         (rnd() % 4) != 0);
+    }
+    gnt_stall_pct = 0;
+    const conv2d_params layers[] = {
+        {16, 16, 3, 8, 3, 3, 1, 1, 1, 1},  {16, 16, 8, 16, 3, 3, 1, 1, 1, 1},
+        {32, 32, 3, 16, 3, 3, 1, 1, 1, 1}, {8, 8, 16, 32, 3, 3, 1, 1, 1, 1},
+        {16, 16, 16, 32, 3, 3, 2, 2, 1, 1},
+    };
+    for (const auto& p : layers) {
+        run_conv_dma(p, false, false, true);
+        run_conv_dma(p, true, true, true);
+    }
+    // K beyond half the weight tiles: the CPU builds the patch matrix.
+    conv2d_params big = {4, 5, w_tiles / 2 * N / 9 + 1, N + 1, 3, 3, 1, 1, 1, 1};
+    run_conv_dma(big, true, true, true, true);
+    mem_reset();
+    std::vector<int8_t> dummy(big.in_h * big.in_w * big.in_c);
+    CHECK(conv2d_i8_accel_dma(&big, dummy.data(), dummy.data(), nullptr, nullptr, nullptr,
+                              nullptr, nullptr) == -1,
+          "fallback without a col buffer");
+    mem_reset();
+}
+
 // 64^3 GEMM through each driver path, cycles and array utilization, with
 // every CPU access costing one bus cycle (the real CPU takes several).
 void report_perf() {
@@ -1034,6 +1259,8 @@ int main(int argc, char** argv) {
     test_gemm();
     test_gemm_dma();
     test_convs();
+    test_im2col();
+    test_conv_dma();
     report_perf();
 
     std::printf("%u checks, %u failures, %" PRIu64 " cycles, %" PRIu64 " bus accesses, %" PRIu64

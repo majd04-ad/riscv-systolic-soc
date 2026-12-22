@@ -7,18 +7,21 @@ print speedup tables.
 
 The Ibex run must report PASSED. Every GEMM and convolution output (CPU
 and accelerator) must hash to the bench_cpu host value for the same case:
-gemm plain/tile/accel/dma against gemm plain, conv im2col against im2col,
-conv gemm/tile/accel/dma against conv gemm. The rq and dmarq outputs are
-INT8 and have no host counterpart; the program checks them on target
-against requant_i32_to_i8 of the CPU result. Exits non-zero on any
-mismatch.
+gemm plain/tile/accel/dma against gemm plain, conv im2col/gather against
+im2col, conv gemm/tile/accel/dma/hw against conv gemm. The rq, dmarq and
+hwrq outputs are INT8 and have no host counterpart; the program checks
+them on target against requant_i32_to_i8 of the CPU result. Exits non-zero
+on any mismatch.
 
-Tables: the CPU-copy driver (gemm_i8_accel) and the DMA driver
-(gemm_i8_accel_dma), with speedups, cycles per MAC, the share of the time
-the array was running (busy) and the MAC utilization (MACs / (N^2 *
-cycles)). With --prev (for example docs/benchmarks/accel_mmio_small.txt,
-the first MMIO version), its gemm_i8_accel cycles are shown and the DMA
-version's speedup over them.
+Tables: GEMMs with the CPU-copy driver (gemm_i8_accel) and the DMA driver
+(gemm_i8_accel_dma); convolution layers with the CPU im2col followed by
+gemm_i8_accel_dma, and conv2d_i8_accel_dma, which has the DMA engine
+gather the patch rows. Both with speedups, the share of the time the array
+was running (busy) and the MAC utilization (MACs / (N^2 * cycles)). With
+--prev (an earlier bench_accel log, for example
+docs/benchmarks/accel_dma_small.txt), the speedup over its best variant is
+shown: gemm_i8_accel_dma (or gemm_i8_accel in a log without it) for the
+GEMMs, CPU im2col + gemm_i8_accel_dma for the layers.
 
 With the optional third log (a bench_cpu run on Ibex, for example
 docs/benchmarks/cpu_baseline_small.txt), the CPU columns and speedups use
@@ -44,15 +47,18 @@ REF_PHASE = {
     ("conv", "tile"): "gemm",
     ("conv", "accel"): "gemm",
     ("conv", "dma"): "gemm",
+    ("conv", "gather"): "im2col",
+    ("conv", "hw"): "gemm",
 }
 
 # Phases checked on target only (INT8 outputs).
-TARGET_ONLY = ("rq", "dmarq")
+TARGET_ONLY = ("rq", "dmarq", "hwrq")
 
 # Phases the accelerator log must have for every host case.
 PHASES = {
     "gemm": ("plain", "tile", "accel", "rq", "dma", "dmarq"),
-    "conv": ("im2col", "gemm", "tile", "accel", "rq", "dma", "dmarq"),
+    "conv": ("im2col", "gemm", "tile", "accel", "rq", "dma", "dmarq", "gather", "hw",
+             "hwrq"),
 }
 
 
@@ -93,7 +99,7 @@ def gemm_table(rows, cpu, prev):
             "gemm_i8_accel", "speedup", "busy", "gemm_i8_accel_dma", "speedup",
             "cycles/MAC", "busy", "MAC util.", "DMA + HW requant", "speedup"]
     if prev:
-        head[10:10] = ["vs first MMIO version"]
+        head[10:10] = ["vs previous"]
     out = ["| " + " | ".join(head) + " |",
            "| --- |" + " ---: |" * (len(head) - 1)]
     names = [k[1] for k in rows if k[0] == "gemm" and k[2] == "plain"]
@@ -107,7 +113,7 @@ def gemm_table(rows, cpu, prev):
                  f"{d['cycles'] / d['macs']:.3f}", busy(d), util(d, dim),
                  f"{dq['cycles']:,}", f"{p['cycles'] / dq['cycles']:.1f}x"]
         if prev:
-            old = prev[("gemm", name, "accel")]
+            old = prev.get(("gemm", name, "dma")) or prev[("gemm", name, "accel")]
             cells[10:10] = [f"{old['cycles'] / d['cycles']:.1f}x"]
         out.append("| " + " | ".join(cells) + " |")
     return "\n".join(out)
@@ -115,27 +121,32 @@ def gemm_table(rows, cpu, prev):
 
 def conv_table(rows, cpu, prev):
     dim = rows.get("dim", 4)
-    head = ["Layer", "MACs", "im2col", "CPU GEMM", "CPU total",
-            "im2col + gemm_i8_accel", "speedup", "gemm_i8_accel_dma", "busy",
-            "MAC util.", "im2col + gemm_i8_accel_dma", "speedup", "im2col share"]
+    # Layers are compared with an earlier log only if it has the DMA driver.
+    if prev and not any(k[0] == "conv" and k[2] == "dma" for k in prev if k != "dim"):
+        prev = None
+    head = ["Layer", "MACs", "CPU total", "im2col + gemm_i8_accel_dma", "speedup",
+            "im2col share", "conv2d_i8_accel_dma", "speedup", "busy", "MAC util.",
+            "with HW requant", "speedup", "CPU im2col", "DMA gather", "speedup"]
     if prev:
-        head[8:8] = ["vs first MMIO version"]
+        head[8:8] = ["vs previous"]
     out = ["| " + " | ".join(head) + " |",
            "| --- |" + " ---: |" * (len(head) - 1)]
     names = [k[1] for k in rows if k[0] == "conv" and k[2] == "gemm"]
     for name in names:
-        c, a, d = (rows[("conv", name, ph)] for ph in ("im2col", "accel", "dma"))
+        c, d, hw, hq, ga = (rows[("conv", name, ph)]
+                            for ph in ("im2col", "dma", "hw", "hwrq", "gather"))
         g = cpu[("conv", name, "gemm")]
-        cpu_total = cpu[("conv", name, "im2col")]["cycles"] + g["cycles"]
-        acc = c["cycles"] + a["cycles"]
+        cpu_im2col = cpu[("conv", name, "im2col")]["cycles"]
+        cpu_total = cpu_im2col + g["cycles"]
         dma = c["cycles"] + d["cycles"]
-        cells = [name, f"{g['macs']:,}", f"{c['cycles']:,}", f"{g['cycles']:,}",
-                 f"{cpu_total:,}", f"{acc:,}", f"{cpu_total / acc:.1f}x",
-                 f"{d['cycles']:,}", busy(d), util(d, dim), f"{dma:,}",
-                 f"{cpu_total / dma:.1f}x", f"{100 * c['cycles'] / dma:.0f}%"]
+        cells = [name, f"{g['macs']:,}", f"{cpu_total:,}", f"{dma:,}",
+                 f"{cpu_total / dma:.1f}x", f"{100 * c['cycles'] / dma:.0f}%",
+                 f"{hw['cycles']:,}", f"{cpu_total / hw['cycles']:.1f}x", busy(hw),
+                 util(hw, dim), f"{hq['cycles']:,}", f"{cpu_total / hq['cycles']:.1f}x",
+                 f"{cpu_im2col:,}", f"{ga['cycles']:,}", f"{cpu_im2col / ga['cycles']:.1f}x"]
         if prev:
-            old = prev[("conv", name, "accel")]
-            cells[8:8] = [f"{old['cycles'] / d['cycles']:.1f}x"]
+            old = prev[("conv", name, "im2col")]["cycles"] + prev[("conv", name, "dma")]["cycles"]
+            cells[8:8] = [f"{old / hw['cycles']:.1f}x"]
         out.append("| " + " | ".join(cells) + " |")
     return "\n".join(out)
 

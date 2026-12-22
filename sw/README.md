@@ -11,7 +11,7 @@ bare-metal later.
 | `lib/include/gemm.h`, `lib/src/gemm.c` | INT8 GEMM with INT32 accumulation: plain baseline and a version tiled for the array |
 | `lib/include/conv.h`, `lib/src/conv.c` | im2col, direct convolution, and convolution as im2col + GEMM |
 | `lib/include/requant.h`, `lib/src/requant.c` | INT32 to INT8 requantization between layers |
-| `driver/include/sa_accel.h`, `driver/src/sa_accel.c` | Accelerator driver: register map, DMA transfers, `gemm_tile_accel` (a `gemm_tile_fn`), `gemm_i8_accel` and `gemm_i8_accel_dma` (see `docs/soc/accelerator.md`) |
+| `driver/include/sa_accel.h`, `driver/src/sa_accel.c` | Accelerator driver: register map, DMA transfers, `gemm_tile_accel` (a `gemm_tile_fn`), `gemm_i8_accel`, `gemm_i8_accel_dma` and `conv2d_i8_accel_dma` (a whole convolution layer, im2col in the DMA engine; see `docs/soc/accelerator.md`) |
 | `tests/` | Self-checking tests and a minimal harness with no printf or malloc |
 | `apps/bench_cpu/` | CPU-only GEMM and im2col benchmark for Ibex (results in `docs/benchmarks/cpu_baseline.md`) |
 | `apps/bench_accel/` | The same cases on the accelerator (results in `docs/benchmarks/accel_mmio.md`) |

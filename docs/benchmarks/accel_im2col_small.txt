@@ -1,0 +1,76 @@
+bench_accel ACCEL_DIM=4 depth=256 overhead_cycles=19 overhead_instret=10
+BENCH gemm 8x8x8 plain cycles=7860 instret=4204 macs=512 hash=fcb57d89
+BENCH gemm 8x8x8 tile cycles=6076 instret=3973 macs=512 hash=fcb57d89 busy=84
+BENCH gemm 8x8x8 accel cycles=2266 instret=1433 macs=512 hash=fcb57d89 busy=84
+BENCH gemm 8x8x8 rq cycles=2397 instret=1564 macs=512 hash=8adcc45e busy=88
+BENCH gemm 8x8x8 dma cycles=1727 instret=780 macs=512 hash=fcb57d89 busy=66
+BENCH gemm 8x8x8 dmarq cycles=1682 instret=758 macs=512 hash=8adcc45e busy=70
+BENCH gemm 16x16x16 plain cycles=59836 instret=30900 macs=4096 hash=34150bb6
+BENCH gemm 16x16x16 tile cycles=36704 instret=23788 macs=4096 hash=34150bb6 busy=464
+BENCH gemm 16x16x16 accel cycles=9434 instret=5895 macs=4096 hash=34150bb6 busy=464
+BENCH gemm 16x16x16 rq cycles=9899 instret=6366 macs=4096 hash=c023be6f busy=472
+BENCH gemm 16x16x16 dma cycles=3227 instret=1456 macs=4096 hash=34150bb6 busy=356
+BENCH gemm 16x16x16 dmarq cycles=3009 instret=1324 macs=4096 hash=c023be6f busy=364
+BENCH gemm 32x32x32 plain cycles=468300 instret=237892 macs=32768 hash=c4eccd8e
+BENCH gemm 32x32x32 tile cycles=249594 instret=160701 macs=32768 hash=c4eccd8e busy=2880
+BENCH gemm 32x32x32 accel cycles=47626 instret=29291 macs=32768 hash=c4eccd8e busy=2880
+BENCH gemm 32x32x32 rq cycles=49431 instret=31114 macs=32768 hash=7c070ab3 busy=2896
+BENCH gemm 32x32x32 dma cycles=6794 instret=3094 macs=32768 hash=c4eccd8e busy=2376
+BENCH gemm 32x32x32 dmarq cycles=5972 instret=2625 macs=32768 hash=7c070ab3 busy=2392
+BENCH gemm 64x64x64 plain cycles=3707500 instret=1868388 macs=262144 hash=68135057
+BENCH gemm 64x64x64 tile cycles=1824128 instret=1170088 macs=262144 hash=68135057 busy=19712
+BENCH gemm 64x64x64 accel cycles=277610 instret=168435 macs=262144 hash=68135057 busy=19712
+BENCH gemm 64x64x64 rq cycles=284783 instret=175650 macs=262144 hash=735cf5e8 busy=19744
+BENCH gemm 64x64x64 dma cycles=21520 instret=10688 macs=262144 hash=68135057 busy=17552
+BENCH gemm 64x64x64 dmarq cycles=21348 instret=10769 macs=262144 hash=735cf5e8 busy=17584
+BENCH conv 16x16x3_3x3_c8 im2col cycles=192940 instret=123171 macs=0 hash=134b898c
+BENCH conv 16x16x3_3x3_c8 gemm cycles=794925 instret=405796 macs=55296 hash=a6d6831a
+BENCH conv 16x16x3_3x3_c8 tile cycles=639692 instret=410678 macs=55296 hash=a6d6831a busy=3766
+BENCH conv 16x16x3_3x3_c8 accel cycles=126669 instret=81734 macs=55296 hash=a6d6831a busy=3766
+BENCH conv 16x16x3_3x3_c8 rq cycles=130275 instret=85338 macs=55296 hash=bb5391b5 busy=3770
+BENCH conv 16x16x3_3x3_c8 dma cycles=7822 instret=4043 macs=55296 hash=a6d6831a busy=3658
+BENCH conv 16x16x3_3x3_c8 dmarq cycles=7078 instret=3748 macs=55296 hash=bb5391b5 busy=3662
+BENCH conv 16x16x3_3x3_c8 gather cycles=3078 instret=1778 macs=0 hash=134b898c
+BENCH conv 16x16x3_3x3_c8 hw cycles=9084 instret=4849 macs=55296 hash=a6d6831a busy=3658
+BENCH conv 16x16x3_3x3_c8 hwrq cycles=8358 instret=4577 macs=55296 hash=bb5391b5 busy=3662
+BENCH conv 16x16x8_3x3_c16 im2col cycles=365740 instret=225911 macs=0 hash=dd287ff2
+BENCH conv 16x16x8_3x3_c16 gemm cycles=4167981 instret=2099492 macs=294912 hash=2ad034b8
+BENCH conv 16x16x8_3x3_c16 tile cycles=2294580 instret=1457021 macs=294912 hash=2ad034b8 busy=19368
+BENCH conv 16x16x8_3x3_c16 accel cycles=261113 instret=156390 macs=294912 hash=2ad034b8 busy=19368
+BENCH conv 16x16x8_3x3_c16 rq cycles=268301 instret=163582 macs=294912 hash=8f375d70 busy=19376
+BENCH conv 16x16x8_3x3_c16 dma cycles=25449 instret=13183 macs=294912 hash=2ad034b8 busy=19404
+BENCH conv 16x16x8_3x3_c16 dmarq cycles=24540 instret=12863 macs=294912 hash=8f375d70 busy=19428
+BENCH conv 16x16x8_3x3_c16 gather cycles=6195 instret=3486 macs=0 hash=dd287ff2
+BENCH conv 16x16x8_3x3_c16 hw cycles=26662 instret=14062 macs=294912 hash=2ad034b8 busy=19404
+BENCH conv 16x16x8_3x3_c16 hwrq cycles=25758 instret=13750 macs=294912 hash=8f375d70 busy=19428
+BENCH conv 32x32x3_3x3_c16 im2col cycles=776364 instret=497139 macs=0 hash=e7cb70c0
+BENCH conv 32x32x3_3x3_c16 gemm cycles=6349869 instret=3236900 macs=442368 hash=35bb3f29
+BENCH conv 32x32x3_3x3_c16 tile cycles=4300612 instret=2761568 macs=442368 hash=35bb3f29 busy=30128
+BENCH conv 32x32x3_3x3_c16 accel cycles=1011569 instret=652718 macs=442368 hash=35bb3f29 busy=30128
+BENCH conv 32x32x3_3x3_c16 rq cycles=1040249 instret=681438 macs=442368 hash=f2ac38d2 busy=30160
+BENCH conv 32x32x3_3x3_c16 dma cycles=40386 instret=20271 macs=442368 hash=35bb3f29 busy=29264
+BENCH conv 32x32x3_3x3_c16 dmarq cycles=37320 instret=19550 macs=442368 hash=f2ac38d2 busy=29296
+BENCH conv 32x32x3_3x3_c16 gather cycles=12259 instret=7049 macs=0 hash=e7cb70c0
+BENCH conv 32x32x3_3x3_c16 hw cycles=44627 instret=23221 macs=442368 hash=35bb3f29 busy=29264
+BENCH conv 32x32x3_3x3_c16 hwrq cycles=41559 instret=22500 macs=442368 hash=f2ac38d2 busy=29296
+BENCH conv 8x8x16_3x3_c32 im2col cycles=160044 instret=96463 macs=0 hash=f0fb6bbc
+BENCH conv 8x8x16_3x3_c32 gemm cycles=4147821 instret=2081380 macs=294912 hash=e479e705
+BENCH conv 8x8x16_3x3_c32 tile cycles=2196732 instret=1405008 macs=294912 hash=e479e705 busy=22176
+BENCH conv 8x8x16_3x3_c32 accel cycles=284169 instret=171946 macs=294912 hash=e479e705 busy=22176
+BENCH conv 8x8x16_3x3_c32 rq cycles=287769 instret=175562 macs=294912 hash=6938b88b busy=22192
+BENCH conv 8x8x16_3x3_c32 dma cycles=27557 instret=14363 macs=294912 hash=e479e705 busy=20880
+BENCH conv 8x8x16_3x3_c32 dmarq cycles=27162 instret=14161 macs=294912 hash=6938b88b busy=20912
+BENCH conv 8x8x16_3x3_c32 gather cycles=3267 instret=1813 macs=0 hash=f0fb6bbc
+BENCH conv 8x8x16_3x3_c32 hw cycles=28249 instret=14780 macs=294912 hash=e479e705 busy=20880
+BENCH conv 8x8x16_3x3_c32 hwrq cycles=27862 instret=14590 macs=294912 hash=6938b88b busy=20912
+BENCH conv 16x16x16_3x3_c32_s2 im2col cycles=160619 instret=97573 macs=0 hash=7f91eddf
+BENCH conv 16x16x16_3x3_c32_s2 gemm cycles=4147821 instret=2081380 macs=294912 hash=48c557e1
+BENCH conv 16x16x16_3x3_c32_s2 tile cycles=2197307 instret=1406118 macs=294912 hash=48c557e1 busy=22176
+BENCH conv 16x16x16_3x3_c32_s2 accel cycles=284169 instret=171946 macs=294912 hash=48c557e1 busy=22176
+BENCH conv 16x16x16_3x3_c32_s2 rq cycles=287769 instret=175562 macs=294912 hash=7fd9cd97 busy=22192
+BENCH conv 16x16x16_3x3_c32_s2 dma cycles=27557 instret=14363 macs=294912 hash=48c557e1 busy=20880
+BENCH conv 16x16x16_3x3_c32_s2 dmarq cycles=27162 instret=14161 macs=294912 hash=7fd9cd97 busy=20912
+BENCH conv 16x16x16_3x3_c32_s2 gather cycles=3265 instret=1810 macs=0 hash=7f91eddf
+BENCH conv 16x16x16_3x3_c32_s2 hw cycles=28249 instret=14780 macs=294912 hash=48c557e1 busy=20880
+BENCH conv 16x16x16_3x3_c32_s2 hwrq cycles=27862 instret=14590 macs=294912 hash=7fd9cd97 busy=20912
+PASSED: 0 mismatches
