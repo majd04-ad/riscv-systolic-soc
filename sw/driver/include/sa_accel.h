@@ -31,6 +31,21 @@
  *                       never built in memory.
  *
  * Call sa_accel_init() once before any of them.
+ * 
+ * Done flags: the DONE register has one sticky flag for the end of a run
+ * and one for the end of a DMA transfer. They stay set until the CPU
+ * writes 1 to them (sa_accel_clear_done) or starts the next run or
+ * transfer, and they drive the interrupt line (fast interrupt 0 on Ibex)
+ * through IRQ_EN, so clearing a flag also acknowledges its interrupt.
+ * sa_accel_done / sa_accel_wait_done read them for code that starts runs
+ * or transfers itself; the GEMM and convolution calls above wait for
+ * their own runs and leave the flags as the hardware set them. They wait
+ * by watching the interrupt line in mip, with the interrupt disabled in
+ * mie. If it is enabled, every run and transfer of those calls interrupts
+ * the CPU; a handler that acknowledges DONE lowers the line before the
+ * driver sees it, so the driver also reads STATUS every SA_WAIT_POLLS
+ * (default 64) polls and goes on once the run or transfer is no longer
+ * busy (a little later than without the handler, but it does not hang).
  *
  * MMIO goes through SA_RD / SA_WR. They are volatile accesses at
  * SA_ACCEL_BASE, unless SA_ACCEL_MMIO_HOOKS is defined, in which case they
@@ -71,6 +86,7 @@
 #define SA_REG_C_BASE   0x03Cu
 #define SA_REG_IRQ_EN   0x040u
 #define SA_REG_BUSY_CYC 0x044u
+#define SA_REG_DONE     0x048u
 #define SA_REG_DMA_CTRL 0x050u
 #define SA_REG_DMA_EXT  0x054u
 #define SA_REG_DMA_LOC  0x058u
@@ -93,6 +109,7 @@
 #define SA_ID_VALUE     0x53410002u
 
 #define SA_INFO_IM2COL   (1u << 8)
+#define SA_INFO_DONE     (1u << 9)
 
 #define SA_CTRL_START    (1u << 0)
 #define SA_CTRL_RQ       (1u << 1)
@@ -107,6 +124,10 @@
 
 #define SA_IRQ_RUN      (1u << 0)
 #define SA_IRQ_DMA      (1u << 1)
+
+/* DONE register flags (write 1 to clear), the same bits as IRQ_EN. */
+#define SA_DONE_RUN     (1u << 0)
+#define SA_DONE_DMA     (1u << 1)
 
 #define SA_DMA_START    (1u << 0)
 #define SA_DMA_TO_MEM   (1u << 1)
@@ -147,7 +168,8 @@ uint32_t sa_mmio_ext_addr(const void *p);
 /*
  * Check the ID and that the hardware array size matches ACCEL_DIM, read
  * the buffer sizes and set the run registers to their defaults. Returns 0
- * on success, -1 if no accelerator answers, -2 on a size mismatch.
+ * on success, -1 if no accelerator answers, -2 on a size mismatch, -3 if
+ * the hardware has no DONE register (INFO.DONE clear).
  */
 int sa_accel_init(void);
 
@@ -192,6 +214,20 @@ int sa_dma_im2col(uint32_t loc, size_t loc_stride, const conv2d_params *p,
 
 /* 1 if the DMA engine has the im2col mode (valid after sa_accel_init). */
 int sa_accel_has_im2col(void);
+
+/*
+ * Done flags, SA_DONE_RUN | SA_DONE_DMA. sa_accel_done returns the flags
+ * that are set. sa_accel_clear_done clears the given ones (write 1 to
+ * clear); a run or transfer that ends at the same moment sets its flag
+ * again, so no completion is lost. sa_accel_wait_done polls until one of
+ * the given flags is set and returns all set flags; it reads the register
+ * over the bus, so while the DMA engine is busy it takes bus cycles from
+ * it (the GEMM calls watch the interrupt line in mip instead).
+
+ */
+uint32_t sa_accel_done(void);
+void sa_accel_clear_done(uint32_t flags);
+uint32_t sa_accel_wait_done(uint32_t flags);
 
 /* gemm_tile_fn running one tile pass on the accelerator. */
 void gemm_tile_accel(const int8_t w[ACCEL_DIM][ACCEL_DIM],

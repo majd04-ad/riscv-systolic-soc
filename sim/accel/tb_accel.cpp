@@ -26,6 +26,7 @@
 //     layer shapes, start pixels and input alignments, and their errors
 //   * conv2d_i8_accel_dma against conv2d_direct_i8_i32 + bias +
 //     requant_i32_to_i8, including the benchmark layers and the fallback
+//   * the driver's waits with an interrupt handler that acknowledges DONE
 //
 //   ./Vsa_accel [seed]
 
@@ -70,6 +71,9 @@ constexpr size_t kMemSize = 4 << 20;
 std::vector<uint8_t> mem(kMemSize);
 size_t mem_top;
 int gnt_stall_pct;  // chance that the bus refuses the DMA engine a cycle
+bool isr_ack;       // model an interrupt handler that acknowledges DONE
+uint64_t isr_acks;
+uint64_t idle_polls;  // STATUS reads in a row that saw the block idle
 
 #ifdef TRACE
 std::unique_ptr<VerilatedFstC> trace;
@@ -238,7 +242,20 @@ bool bus(uint32_t addr, bool we, uint32_t be, uint32_t wdata, uint32_t* rdata) {
 
 extern "C" uint32_t sa_mmio_read(uint32_t off) {
     uint32_t v = 0;
+    // The handler runs as soon as the line is high, before the read.
+    if (isr_ack && top->irq_o) {
+        bus(SA_REG_DONE, true, 0xf, SA_DONE_RUN | SA_DONE_DMA, nullptr);
+        ++isr_acks;
+    }
     bus(off, false, 0xf, 0, &v);
+    // A driver that keeps polling an idle block with no DONE flag set waits forever.
+    const uint32_t live = SA_STATUS_BUSY | SA_STATUS_DONE | SA_STATUS_DMA_BUSY | SA_STATUS_DMA_DONE;
+    idle_polls = (isr_ack && off == SA_REG_STATUS && !(v & live)) ? idle_polls + 1 : 0;
+    if (idle_polls > 100000) {
+        std::printf("FAIL driver still waiting after the interrupt handler acknowledged DONE\n"
+                    "FAILED\n");
+        std::exit(1);
+    }
     return v;
 }
 
@@ -267,6 +284,8 @@ void test_regs() {
     CHECK((v & 0xff) == static_cast<uint32_t>(N), "INFO.N = %u", v & 0xff);
     CHECK((v >> 16) == hw_depth, "INFO.DEPTH = %u", v >> 16);
     CHECK(v & SA_INFO_IM2COL, "INFO.IM2COL");
+    CHECK(v & SA_INFO_DONE, "INFO.DONE");
+    CHECK(sa_mmio_read(SA_REG_DONE) == 0, "DONE after reset");
     CHECK(sa_accel_has_im2col(), "driver sees the im2col mode");
     CHECK(depth == std::min(hw_depth, a_depth) / 2, "driver depth %zu", depth);
     CHECK(sa_mmio_read(SA_REG_STATUS) == 0, "STATUS after reset");
@@ -360,8 +379,8 @@ void test_regs() {
 
     // Unmapped addresses answer with an error.
     expect_errors = true;
-    CHECK(bus(0x0048, false, 0xf, 0, nullptr), "read in the register gap");
-    CHECK(bus(0x0048, true, 0xf, 0, nullptr), "write in the register gap");
+    CHECK(bus(0x004C, false, 0xf, 0, nullptr), "read in the register gap");
+    CHECK(bus(0x004C, true, 0xf, 0, nullptr), "write in the register gap");
     CHECK(bus(0x0084, false, 0xf, 0, nullptr), "read past the last register");
     CHECK(bus(0x03FC, true, 0xf, 0, nullptr), "write past the last register");
     if (SA_W_ADDR(w_rows, 0) < SA_Q_OFF)
@@ -565,6 +584,88 @@ void run_multipass(size_t rows, size_t k, int half, bool acc_zero, bool rq, size
     }
 }
 
+// The DONE register: sticky flags, set at the end of every run (refused
+// ones included) and transfer, cleared by writing 1 or by the next start,
+// writable while busy, and driving the interrupt through IRQ_EN.
+void test_done() {
+    uint32_t v = 0;
+
+    default_layout();
+    sa_mmio_write(SA_REG_DONE, SA_DONE_RUN | SA_DONE_DMA);
+    CHECK(sa_accel_done() == 0, "DONE after clearing: 0x%x", sa_accel_done());
+
+    // A run sets RUN, which stays set and drives the interrupt until the
+    // CPU clears it; writing 0, or 1 to the other flag, leaves it alone.
+    sa_mmio_write(SA_REG_ROWS, 3);
+    sa_mmio_write(SA_REG_IRQ_EN, SA_IRQ_RUN);
+    sa_mmio_write(SA_REG_CTRL, SA_CTRL_START | SA_CTRL_ACC_ZERO);
+    CHECK(sa_mmio_read(SA_REG_DONE) == 0, "DONE while the run is going");
+    CHECK(sa_accel_wait_done(SA_DONE_RUN) == SA_DONE_RUN, "wait_done returns RUN");
+    for (int i = 0; i < 20; i++)
+        tick();
+    CHECK(sa_mmio_read(SA_REG_DONE) == SA_DONE_RUN, "DONE.RUN is sticky");
+    CHECK(sa_mmio_read(SA_REG_STATUS) == SA_STATUS_DONE, "STATUS.DONE mirrors DONE.RUN");
+    CHECK(top->irq_o, "irq from DONE.RUN");
+    sa_mmio_write(SA_REG_DONE, 0);
+    sa_mmio_write(SA_REG_DONE, SA_DONE_DMA);
+    CHECK(sa_accel_done() == SA_DONE_RUN, "DONE.RUN kept by writing 0 or the DMA bit");
+    sa_accel_clear_done(SA_DONE_RUN);
+    CHECK(sa_mmio_read(SA_REG_DONE) == 0, "DONE.RUN cleared");
+    CHECK(sa_mmio_read(SA_REG_STATUS) == 0, "STATUS.DONE cleared with it");
+    CHECK(!top->irq_o, "clearing DONE.RUN acknowledges the irq");
+
+    // Byte enables: only byte 0 holds the flags.
+    sa_mmio_write(SA_REG_CTRL, SA_CTRL_START | SA_CTRL_ACC_ZERO);
+    sa_accel_wait_done(SA_DONE_RUN);
+    bus(SA_REG_DONE, true, 0xe, 0xffffffff, nullptr);
+    CHECK(sa_accel_done() == SA_DONE_RUN, "DONE write without byte 0");
+
+    // The next START clears it as before, and DONE can be written while a
+    // run is going without a bus error or any effect on the run.
+    sa_mmio_write(SA_REG_ROWS, static_cast<uint32_t>(depth));
+    sa_mmio_write(SA_REG_CTRL, SA_CTRL_START | SA_CTRL_ACC_ZERO);
+    CHECK(!top->irq_o, "START clears DONE.RUN and the irq");
+    CHECK(!bus(SA_REG_DONE, true, 0xf, SA_DONE_RUN | SA_DONE_DMA, nullptr),
+          "DONE write while busy");
+    v = sa_mmio_read(SA_REG_STATUS);
+    CHECK(v == SA_STATUS_BUSY, "run still going after the DONE write: 0x%x", v);
+    wait_idle(SA_STATUS_BUSY, "run");
+    CHECK(sa_mmio_read(SA_REG_DONE) == SA_DONE_RUN, "DONE.RUN after the long run");
+
+    // A refused START (operands past the buffer) also ends with DONE set.
+    sa_mmio_write(SA_REG_DONE, SA_DONE_RUN);
+    sa_mmio_write(SA_REG_C_BASE, static_cast<uint32_t>(hw_depth - 1));
+    sa_mmio_write(SA_REG_ROWS, 2);
+    sa_mmio_write(SA_REG_CTRL, SA_CTRL_START);
+    CHECK(sa_mmio_read(SA_REG_STATUS) == (SA_STATUS_DONE | SA_STATUS_ERR), "refused START");
+    CHECK(sa_mmio_read(SA_REG_DONE) == SA_DONE_RUN, "DONE.RUN after a refused START");
+    sa_mmio_write(SA_REG_DONE, SA_DONE_RUN);
+    default_layout();
+
+    // DMA: its own flag, cleared on its own, irq through IRQ_EN.DMA.
+    mem_reset();
+    uint8_t* src = mem_alloc<uint8_t>(64);
+    for (int i = 0; i < 64; i++)
+        src[i] = static_cast<uint8_t>(i);
+    sa_mmio_write(SA_REG_IRQ_EN, SA_IRQ_DMA);
+    sa_mmio_write(SA_REG_CTRL, SA_CTRL_START | SA_CTRL_ACC_ZERO);
+    sa_accel_wait_done(SA_DONE_RUN);
+    CHECK(!top->irq_o, "IRQ_EN.DMA ignores DONE.RUN");
+    CHECK(sa_dma_to_accel(SA_A_ADDR(a_depth / 2, 0), SA_A_STRIDE * 4u, src, 16, 16, 4) == 0,
+          "DMA for the DONE test");
+    CHECK(sa_accel_done() == (SA_DONE_RUN | SA_DONE_DMA), "DONE after run and DMA: 0x%x",
+          sa_accel_done());
+    CHECK(top->irq_o, "irq from DONE.DMA");
+    sa_accel_clear_done(SA_DONE_DMA);
+    CHECK(sa_accel_done() == SA_DONE_RUN, "DONE.DMA cleared alone");
+    CHECK(!(sa_mmio_read(SA_REG_STATUS) & SA_STATUS_DMA_DONE), "STATUS.DMA_DONE cleared");
+    CHECK(!top->irq_o, "clearing DONE.DMA acknowledges the irq");
+    // The registers were written behind the driver's cache: start from scratch.
+    mem_reset();
+    sa_accel_init();
+    CHECK(sa_accel_done() == 0, "sa_accel_init clears DONE");
+}
+
 void test_multipass() {
     run_multipass(depth, 3 * N + 1, 0, true, false, 0);
     run_multipass(std::min<size_t>(depth, 2 * N + 2), 5 * N, 1, false, true, 1);
@@ -678,6 +779,8 @@ void test_dma() {
     dma_program(kMemBase, 0, SA_A_OFF, 4, 0, 5);
     sa_mmio_write(SA_REG_DMA_CTRL, SA_DMA_START);
     CHECK(dma_status() == SA_STATUS_DMA_DONE, "zero-byte DMA 0x%x", dma_status());
+    // dma_program bypasses the driver's register cache: start from scratch.
+    sa_accel_init();
 
     // Into the accelerator at every alignment, lengths around word edges.
     for (int stall : {0, 30}) {
@@ -777,7 +880,7 @@ void test_dma() {
             {0x10, 4, SA_A_OFF, 4, 4, 2, 0, "memory bus error in"},
             {0x10, 4, SA_A_OFF, 4, 4, 2, SA_DMA_TO_MEM, "memory bus error out"},
             {kMemBase, 4, 0x0000, 4, 4, 2, 0, "registers are not a DMA target"},
-            {kMemBase, 4, 0x0048, 4, 4, 2, SA_DMA_TO_MEM, "unmapped local address"},
+            {kMemBase, 4, 0x004C, 4, 4, 2, SA_DMA_TO_MEM, "unmapped local address"},
             {kMemBase, 4, SA_C_OFF, 0xC000, 4, 2, 0, "local rows wrap past the window"},
             {kMemBase, 4, 0xFFFC, 4, 8, 1, 0, "local row runs past the window"},
         };
@@ -819,6 +922,7 @@ void test_dma() {
         default_layout();
     }
     mem_reset();
+    sa_accel_init();
 }
 
 // ---------------------------------------------------------------------------
@@ -925,6 +1029,26 @@ void test_gemm_dma() {
     // K too large for half the weight tiles: falls back to gemm_i8_accel.
     test_gemm_accel(5, N + 1, w_tiles / 2 * N + 1, true, true, true, gemm_i8_accel_dma,
                     "gemm_i8_accel_dma fallback");
+    mem_reset();
+}
+
+// An interrupt handler that acknowledges DONE while the driver waits: the
+// driver's waits must not need to see the flag. IRQ_EN drives the line
+// from both flags; the handler clears them whenever the line is high.
+void run_conv_dma(const conv2d_params& p, bool use_bias, bool use_rq, bool want_out,
+                  bool give_col);
+
+void test_isr_ack() {
+    sa_mmio_write(SA_REG_IRQ_EN, SA_IRQ_RUN | SA_IRQ_DMA);
+    isr_ack = true;
+    isr_acks = 0;
+    test_gemm_accel(2 * depth + 3, 2 * N + 1, 3 * N + 2, true, true, true);
+    test_gemm_accel(2 * depth + 3, 2 * N + 1, 3 * N + 2, true, true, true, gemm_i8_accel_dma,
+                    "gemm_i8_accel_dma, handler acknowledges DONE");
+    run_conv_dma({9, 7, 3, N + 2, 3, 3, 1, 1, 1, 1}, true, true, true, false);
+    isr_ack = false;
+    CHECK(isr_acks > 0, "the interrupt handler never ran");
+    sa_mmio_write(SA_REG_IRQ_EN, 0);
     mem_reset();
 }
 
@@ -1254,6 +1378,7 @@ int main(int argc, char** argv) {
 
     test_regs();
     test_busy();
+    test_done();
     test_multipass();
     test_dma();
     test_gemm();
@@ -1261,6 +1386,7 @@ int main(int argc, char** argv) {
     test_convs();
     test_im2col();
     test_conv_dma();
+    test_isr_ack();
     report_perf();
 
     std::printf("%u checks, %u failures, %" PRIu64 " cycles, %" PRIu64 " bus accesses, %" PRIu64
