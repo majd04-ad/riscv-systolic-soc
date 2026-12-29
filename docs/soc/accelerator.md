@@ -62,7 +62,8 @@ cycle counts in [`cpu_baseline.md`](../benchmarks/cpu_baseline.md)).
 The accelerator's interrupt line goes to Ibex fast interrupt 0 (bit 16 of
 `mip`/`mie`). The driver does not take the interrupt; it polls `mip`, a
 CSR read that keeps the CPU off the bus while it waits (see
-[Driver](#driver-swdriver)).
+[Driver](#driver-swdriver)). The CPU can also read and clear the
+[done flags](#done-flags) over the bus.
 
 Parameters: `AccelN` (array size, default 4) and `AccelDepth` (C and Q
 rows, default 512). `sa_accel` also has `A_DEPTH` (A units, default 4096
@@ -76,14 +77,14 @@ buffers are 2 kB (W), 16 kB (A), 8 kB (C) and 2 kB (Q).
 Base `0x0004_0000`, 64 kB window. ID `0x5341_0002` (the first version was
 `0x5341_0001`). The im2col mode only added registers and bits, so the ID
 is unchanged and older software runs as before; `INFO.IM2COL` says whether
-the mode is there.
+the mode is there, and `INFO.DONE` does the same for the `DONE` register.
 
 | Offset | Name | Access | Contents |
 | --- | --- | --- | --- |
 | `0x000` | `ID` | RO | `0x5341_0002` |
-| `0x004` | `INFO` | RO | `[7:0]` N, `[8]` IM2COL (the DMA engine has the im2col mode), `[31:16]` DEPTH (C and Q rows) |
+| `0x004` | `INFO` | RO | `[7:0]` N, `[8]` IM2COL (the DMA engine has the im2col mode), `[9]` DONE (the `DONE` register exists), `[31:16]` DEPTH (C and Q rows) |
 | `0x008` | `CTRL` | RW | `[0]` START (write 1 to start, reads 0), `[1]` RQ, `[2]` ACC_ZERO |
-| `0x00C` | `STATUS` | RO | `[0]` BUSY, `[1]` DONE, `[2]` ERR, `[8]` DMA_BUSY, `[9]` DMA_DONE, `[10]` DMA_ERR |
+| `0x00C` | `STATUS` | RO | `[0]` BUSY, `[1]` DONE, `[2]` ERR, `[8]` DMA_BUSY, `[9]` DMA_DONE, `[10]` DMA_ERR (DONE and DMA_DONE read the two `DONE` flags) |
 | `0x010` | `ROWS` | RW | rows per run, 0 to DEPTH (larger values are clamped) |
 | `0x014` | `RQ_MULT` | RW | requantization multiplier |
 | `0x018` | `RQ_SHIFT` | RW | `[5:0]` requantization shift |
@@ -98,6 +99,7 @@ the mode is there.
 | `0x03C` | `C_BASE` | RW | `[15:0]` C and Q row of row 0 |
 | `0x040` | `IRQ_EN` | RW | `[0]` DONE drives the interrupt, `[1]` DMA_DONE drives it |
 | `0x044` | `BUSY_CYC` | RW | cycles any run was in progress; a write clears it |
+| `0x048` | `DONE` | W1C | `[0]` RUN, `[1]` DMA; sticky, write 1 to clear (see [Done flags](#done-flags)) |
 | `0x050` | `DMA_CTRL` | RW | `[0]` START (write 1, reads 0), `[1]` DIR: 0 memory to accelerator, 1 accelerator to memory, `[2]` IM2COL: gather patch rows (DIR 0 only) |
 | `0x054` | `DMA_EXT` | RW | system memory byte address of the first row |
 | `0x058` | `DMA_LOC` | RW | `[15:0]` offset of the first row in this window (word aligned) |
@@ -163,6 +165,35 @@ in N + 1 + ROWS + 2N cycles.
 A START is refused, with DONE and ERR set and nothing run, if an operand
 would fall outside its buffer or cross from one half into the other (see
 below). ROWS = 0 finishes at once.
+
+## Done flags
+
+`DONE` (`0x048`) holds two flags, in the same bit positions as `IRQ_EN`:
+
+- `[0]` RUN: a run ended, or a START was refused (`STATUS.ERR` tells which).
+- `[1]` DMA: a DMA transfer ended, with or without an error (`STATUS.DMA_ERR`).
+
+They are the flags `STATUS.DONE` and `STATUS.DMA_DONE` always showed. A
+flag stays set until the CPU writes 1 to it or the next START of its kind;
+writing 0 leaves it alone. `DONE` is not locked while a run or transfer is
+going, and if one ends in the same cycle as the clear, its flag stays set.
+
+The interrupt line is still `(IRQ_EN[0] & RUN) | (IRQ_EN[1] & DMA)`.
+Before this register, nothing but the next START lowered it, so an
+interrupt handler could not acknowledge it. Now the handler writes 1 to
+the flag it served.
+
+| Use | How |
+| --- | --- |
+| Poll over the bus | read `DONE` until the flag is set, then write it back |
+| Poll off the bus (the driver) | set `IRQ_EN`, leave `mie` bit 16 clear, spin on `mip` bit 16 |
+| Take the interrupt | set `IRQ_EN` and `mie` bit 16; the handler writes 1 to `DONE` |
+
+The driver's GEMM and convolution calls wait on `mip`. If the interrupt is
+enabled during one of them and the handler clears `DONE`, the line drops
+before the driver sees it. So the driver also reads `STATUS` every
+`SA_WAIT_POLLS` (64) `mip` polls and stops waiting once `BUSY` (or
+`DMA_BUSY`) is clear. Without that check the call would wait forever.
 
 ## Ping-pong buffers
 
@@ -302,7 +333,15 @@ the chunk changes, the next chunk's A rows. Then it waits for run j.
 Waiting: on Ibex the driver sets `IRQ_EN` to the event it waits for and
 spins on the accelerator's bit in `mip` (a CSR read) instead of reading
 `STATUS` over the bus, which would take bus cycles away from the DMA engine.
-The interrupt stays disabled in `mie` and is never taken.
+The interrupt stays disabled in `mie` and is never taken. Every
+`SA_WAIT_POLLS` polls it also reads `STATUS`, so the wait ends even if a
+handler cleared the done flag (see [Done flags](#done-flags)).
+
+For code that starts runs or transfers itself, `sa_accel_done()` returns
+the set flags (`SA_DONE_RUN`, `SA_DONE_DMA`), `sa_accel_clear_done(flags)`
+clears them and `sa_accel_wait_done(flags)` polls until one is set.
+`sa_accel_init()` clears both and returns -3 on hardware without the
+register.
 
 **`conv2d_i8_accel_dma`** runs a whole convolution layer, bias and
 requantization included, without im2col on the CPU:
@@ -346,7 +385,9 @@ reads the buffer sizes and sets the run registers to their defaults.
   memory model that only grants cycles the CPU leaves free (and, in some
   tests, refuses 20 to 30% of the rest at random). It checks the register
   map, byte enables, error responses (unmapped addresses, locked halves,
-  registers of a busy run or transfer), the run length in `CYCLES` for one
+  registers of a busy run or transfer), the `DONE` flags and the
+  interrupt they drive, the driver's waits with a handler that clears
+  `DONE`, the run length in `CYCLES` for one
   and many passes, multi-pass runs with K not a multiple of N, garbage in
   the padding, strided rows and bases in either half, the range check, DMA
   transfers both ways at every byte alignment, stride 0, every DMA error

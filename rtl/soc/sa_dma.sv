@@ -53,7 +53,8 @@
 // transfer with err_o set; so do an im2col transfer to memory, out_w = 0,
 // ox0 >= out_w and im2col rows over 65535 bytes. done_o is set when a
 // transfer ends, with or without error; both are cleared by the next
-// start.
+// start, and done_o also by done_clr_i (ignored while busy, so a transfer
+// that ends in the same cycle keeps it set).
 module sa_dma (
   input  logic        clk_i,
   input  logic        rst_ni,
@@ -61,6 +62,7 @@ module sa_dma (
   // Configuration, sampled at start_i (the im2col fields are read during
   // the transfer's set-up and must not change while busy_o is set)
   input  logic        start_i,
+  input  logic        done_clr_i,     // clear done_o (the CPU acknowledged it)
   input  logic        dir_i,          // 0: memory -> accelerator, 1: accelerator -> memory
   input  logic        im2col_i,
   input  logic [31:0] ext_i,
@@ -487,6 +489,9 @@ module sa_dma (
       rd_pend_q <= 1'b0;
       wr_pend_q <= 1'b0;
       rd_zero_q <= 1'b0;
+      if (done_clr_i) begin
+        done_q <= 1'b0;
+      end
       if (start_i) begin
         done_q       <= 1'b0;
         err_q        <= 1'b0;

@@ -28,12 +28,16 @@
 // results drain while the array computes. The DMA engine can also build
 // im2col patch rows of an HWC tensor straight into A (DMA_CTRL.IM2COL and
 // the IM_* registers), so a convolution needs no im2col pass on the CPU.
-// irq_o signals the end of a run or of a DMA transfer.
+// irq_o signals the end of a run or of a DMA transfer. The CPU can also
+// poll the DONE register, whose flags stay set until it writes 1 to them
+// (or starts the next run or transfer), and which acknowledges the
+// interrupt.
 //
 // Address map (offsets in a 64 kB window; see docs/soc/accelerator.md):
 //
 //   0x0000 ID         RO  0x5341_0002
 //   0x0004 INFO       RO  [7:0] N, [8] IM2COL (DMA im2col mode present),
+//                         [9] DONE register present,
 //                         [31:16] DEPTH (rows of C and Q)
 //   0x0008 CTRL       RW  [0] START (write 1, reads 0), [1] RQ, [2] ACC_ZERO
 //   0x000C STATUS     RO  [0] BUSY, [1] DONE, [2] ERR (last START refused),
@@ -52,6 +56,8 @@
 //   0x003C C_BASE     RW  [15:0] C and Q row of row 0
 //   0x0040 IRQ_EN     RW  [0] run DONE, [1] DMA_DONE
 //   0x0044 BUSY_CYC   RW  cycles any run was in progress; a write clears it
+//   0x0048 DONE       W1C [0] RUN (STATUS.DONE), [1] DMA (STATUS.DMA_DONE);
+//                         write 1 to clear
 //   0x0050 DMA_CTRL   RW  [0] START (write 1, reads 0), [1] DIR (1: to memory),
 //                         [2] IM2COL (gather im2col patch rows, DIR 0 only)
 //   0x0054 DMA_EXT    RW  system memory byte address of row 0
@@ -161,6 +167,7 @@ module sa_accel #(
   localparam logic [7:0] REG_C_BASE     = 8'h0F;
   localparam logic [7:0] REG_IRQ_EN     = 8'h10;
   localparam logic [7:0] REG_BUSY_CYC   = 8'h11;
+  localparam logic [7:0] REG_DONE       = 8'h12;
   localparam logic [7:0] REG_DMA_CTRL   = 8'h14;
   localparam logic [7:0] REG_DMA_EXT    = 8'h15;
   localparam logic [7:0] REG_DMA_LOC    = 8'h16;
@@ -196,7 +203,7 @@ module sa_accel #(
   } dec_t;
 
   function automatic logic reg_mapped(logic [7:0] idx);
-    return (idx <= REG_BUSY_CYC) || (idx >= REG_DMA_CTRL && idx <= REG_IM_START);
+    return (idx <= REG_DONE) || (idx >= REG_DMA_CTRL && idx <= REG_IM_START);
   endfunction
 
   /* verilator lint_off UNUSEDSIGNAL */
@@ -285,6 +292,7 @@ module sa_accel #(
   logic [7:0]         reg_idx;
   logic               bus_locked, run_reg, dma_reg;
   logic               bus_err, bus_wr, bus_rd, bus_buf, start, dma_start;
+  logic               done_clr, dma_done_clr;
 
   assign busy    = (state_q != StIdle);
   assign busy_o  = busy;
@@ -316,6 +324,12 @@ module sa_accel #(
                      be_i[0] & wdata_i[0];
   assign dma_start = bus_wr & (bus_dec.sel == SelReg) & (reg_idx == REG_DMA_CTRL) &
                      be_i[0] & wdata_i[0];
+  // DONE is write-1-to-clear. It can be written at any time; a run or
+  // transfer that ends in the same cycle sets its flag again.
+  assign done_clr     = bus_wr & (bus_dec.sel == SelReg) & (reg_idx == REG_DONE) &
+                        be_i[0] & wdata_i[0];
+  assign dma_done_clr = bus_wr & (bus_dec.sel == SelReg) & (reg_idx == REG_DONE) &
+                        be_i[0] & wdata_i[1];
 
   function automatic logic [31:0] merge_be(logic [31:0] old, logic [31:0] wdata, logic [3:0] be);
     logic [31:0] r;
@@ -627,6 +641,7 @@ module sa_accel #(
     .clk_i,
     .rst_ni,
     .start_i      (dma_start),
+    .done_clr_i   (dma_done_clr),
     .dir_i        (wdata_i[1]),
     .im2col_i     (wdata_i[2]),
     .ext_i        (dma_ext_q),
@@ -770,6 +785,10 @@ module sa_accel #(
       slot_zero_q   <= 1'b0;
       slot_last_q   <= 1'b0;
     end else begin
+      // Cleared by the CPU; set again below if the run ends now.
+      if (done_clr) begin
+        done_q <= 1'b0;
+      end
       unique case (state_q)
         StIdle: begin
           if (start) begin
@@ -931,7 +950,7 @@ module sa_accel #(
   always_comb begin
     unique case (reg_idx)
       REG_ID:         reg_rdata = ID;
-      REG_INFO:       reg_rdata = {16'(DEPTH), 7'h00, 1'b1, 8'(N)};
+      REG_INFO:       reg_rdata = {16'(DEPTH), 6'h00, 1'b1, 1'b1, 8'(N)};
       REG_CTRL:       reg_rdata = {29'b0, mode_acc_zero_q, mode_rq_q, 1'b0};
       REG_STATUS:     reg_rdata = {21'b0, dma_err, dma_done, dma_busy,
                                    5'b0, err_q, done_q, busy};
@@ -949,6 +968,7 @@ module sa_accel #(
       REG_C_BASE:     reg_rdata = 32'(c_base_q);
       REG_IRQ_EN:     reg_rdata = 32'(irq_en_q);
       REG_BUSY_CYC:   reg_rdata = busy_cyc_q;
+      REG_DONE:       reg_rdata = {30'b0, dma_done, done_q};
       REG_DMA_CTRL:   reg_rdata = {29'b0, dma_im_q, dma_dir_q, 1'b0};
       REG_DMA_EXT:    reg_rdata = dma_ext_q;
       REG_DMA_LOC:    reg_rdata = 32'(dma_loc_q);

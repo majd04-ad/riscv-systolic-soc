@@ -48,27 +48,50 @@ static void set_reg(int r, uint32_t v)
 }
 
 /*
- * Wait until a STATUS done bit is set. On Ibex the CPU watches the
- * accelerator's interrupt line in the mip CSR (fast interrupt 0) instead of
- * polling STATUS, so it stays off the bus while the DMA engine uses it.
- * mip shows the line whether or not the interrupt is enabled; the driver
- * leaves it disabled in mie, so no trap is ever taken. IRQ_EN selects
- * which done bit drives the line.
+ * mip polls between two STATUS reads in wait_status: often enough that a
+ * lost interrupt line costs little, rarely enough that a normal wait
+ * (a few hundred cycles) does not read STATUS at all.
  */
-static void wait_status(uint32_t done_bit, uint32_t irq_bit)
+#ifndef SA_WAIT_POLLS
+#define SA_WAIT_POLLS 64
+#endif
+
+/*
+ * Wait for the end of a run or DMA transfer: until its done flag is set,
+ * or, should something else have cleared the flag first (an interrupt
+ * handler acknowledging DONE), until its busy bit in STATUS is clear. Both
+ * mean the same here: the caller started the run or transfer, and busy is
+ * set from the cycle after its START. On Ibex the CPU watches the
+ * accelerator's interrupt line in the mip CSR (fast interrupt 0) instead
+ * of polling STATUS, so it stays off the bus while the DMA engine uses it,
+ * and reads STATUS only every SA_WAIT_POLLS polls. mip shows the line
+ * whether or not the interrupt is enabled; the driver leaves it disabled
+ * in mie. IRQ_EN selects which done flag drives the line.
+ */
+static void wait_status(uint32_t done_bit, uint32_t busy_bit, uint32_t irq_bit)
 {
 #if defined(__riscv) && !defined(SA_ACCEL_MMIO_HOOKS)
     uint32_t mip;
+    unsigned n;
 
     set_reg(R_IRQ_EN, irq_bit);
-    do {
-        __asm__ volatile("csrr %0, mip" : "=r"(mip));
-    } while (!(mip & (1u << 16)));
+    for (;;) {
+        for (n = 0; n < SA_WAIT_POLLS; n++) {
+            __asm__ volatile("csrr %0, mip" : "=r"(mip));
+            if (mip & (1u << 16))
+                return;
+        }
+        if (!(SA_RD(SA_REG_STATUS) & busy_bit))
+            return;
+    }
     (void)done_bit;
 #else
+    uint32_t status;
+
     (void)irq_bit;
-    while (!(SA_RD(SA_REG_STATUS) & done_bit))
-        ;
+    do {
+        status = SA_RD(SA_REG_STATUS);
+    } while (!(status & done_bit) && (status & busy_bit));
 #endif
 }
 
@@ -82,6 +105,9 @@ int sa_accel_init(void)
     info = SA_RD(SA_REG_INFO);
     if ((info & 0xffu) != ACCEL_DIM)
         return -2;
+    /* The driver needs the DONE register (INFO.DONE). */
+    if (!(info & SA_INFO_DONE))
+        return -3;
     info2 = SA_RD(SA_REG_INFO2);
     accel_c_half = (size_t)(info >> 16) / 2;
     accel_a_half = (size_t)(info2 & 0xffffu) / 2;
@@ -98,6 +124,7 @@ int sa_accel_init(void)
     set_reg(R_K, ACCEL_DIM);
     set_reg(R_A_RSTRIDE, 1);
     SA_WR(SA_REG_BUSY_CYC, 0);
+    SA_WR(SA_REG_DONE, SA_DONE_RUN | SA_DONE_DMA);
     return accel_depth ? 0 : -1;
 }
 
@@ -109,6 +136,26 @@ size_t sa_accel_depth(void)
 int sa_accel_has_im2col(void)
 {
     return accel_im2col;
+}
+
+uint32_t sa_accel_done(void)
+{
+    return SA_RD(SA_REG_DONE) & (SA_DONE_RUN | SA_DONE_DMA);
+}
+
+void sa_accel_clear_done(uint32_t flags)
+{
+    SA_WR(SA_REG_DONE, flags & (SA_DONE_RUN | SA_DONE_DMA));
+}
+
+uint32_t sa_accel_wait_done(uint32_t flags)
+{
+    uint32_t done;
+
+    do {
+        done = sa_accel_done();
+    } while (flags != 0 && !(done & flags));
+    return done;
 }
 
 uint32_t sa_accel_last_cycles(void)
@@ -191,7 +238,7 @@ static void start_run(size_t rows, uint32_t flags)
 
 static void wait_run(void)
 {
-    wait_status(SA_STATUS_DONE, SA_IRQ_RUN);
+    wait_status(SA_STATUS_DONE, SA_STATUS_BUSY, SA_IRQ_RUN);
 }
 
 static void run(size_t rows, uint32_t flags)
@@ -208,7 +255,7 @@ static int dma_go(uint32_t flags)
     /* The engine reads and writes memory behind the compiler's back. */
     __asm__ volatile("" : : : "memory");
     SA_WR(SA_REG_DMA_CTRL, SA_DMA_START | flags);
-    wait_status(SA_STATUS_DMA_DONE, SA_IRQ_DMA);
+    wait_status(SA_STATUS_DMA_DONE, SA_STATUS_DMA_BUSY, SA_IRQ_DMA);
     err = (SA_RD(SA_REG_STATUS) & SA_STATUS_DMA_ERR) != 0;
     __asm__ volatile("" : : : "memory");
     return err ? -1 : 0;
